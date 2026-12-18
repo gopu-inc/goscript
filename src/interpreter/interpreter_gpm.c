@@ -28,6 +28,10 @@
 #include <wchar.h>
 #include <wctype.h>
 #include <zlib.h>
+#include <stdarg.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 #define GPM_RESPONSE_LIMIT (16u * 1024u * 1024u)
 extern int goscript_argc;
@@ -35,6 +39,7 @@ extern char **goscript_argv;
 static char *gpm_read_file(const char *path);
 static int gpm_archive_extract(const char *archive,const char *dest);
 static char *gpm_json_get(const char *json,const char *key);
+static int gpm_path_exists(const char *path);
 
 static char *run_capture(char *const argv[], int *status) {
     int p[2]; if (pipe(p) != 0) return NULL;
@@ -584,6 +589,259 @@ static int gpm_copy_node(const char *source,const char *destination){
     return ok;
 }
 static int gpm_copy_tree(const char *source,const char *destination){return gpm_copy_node(nz(source),nz(destination));}
+
+static int gpm_run_wait(char *const argv[]){
+    pid_t pid=fork();
+    if(pid<0)return 0;
+    if(pid==0){execvp(argv[0],argv);_exit(127);}
+    int status=0;
+    while(waitpid(pid,&status,0)<0){if(errno!=EINTR)return 0;}
+    return WIFEXITED(status)?WEXITSTATUS(status):128;
+}
+
+static int gpm_compile_native(const char *source,const char *output){
+    if(!source||!*source||!output||!*output)return 0;
+#if defined(__linux__) || defined(__CYGWIN__)
+    char runner[PATH_MAX];
+    ssize_t length=readlink("/proc/self/exe",runner,sizeof(runner)-1);
+    if(length<=0||(size_t)length>=sizeof(runner)-1){
+        fprintf(stderr,"gscript compiler: cannot locate the running gd executable\n");return 0;
+    }
+    runner[length]=0;
+#elif defined(__APPLE__)
+    char runner[PATH_MAX],resolved[PATH_MAX];uint32_t size=sizeof(runner);
+    if(_NSGetExecutablePath(runner,&size)!=0||!realpath(runner,resolved)){
+        fprintf(stderr,"gscript compiler: cannot locate the running gd executable\n");return 0;
+    }
+    snprintf(runner,sizeof(runner),"%s",resolved);
+#else
+    fprintf(stderr,"gscript compiler: native executable generation is not supported on this host yet\n");
+    return 0;
+#endif
+    char *args[]={runner,"--compile-native",(char*)source,"--output",(char*)output,NULL};
+    return gpm_run_wait(args)==0;
+}
+
+static int gpm_is_directory(const char *path){struct stat st;return path&&*path&&stat(path,&st)==0&&S_ISDIR(st.st_mode);}
+
+static int gpm_path_format(char *out,size_t capacity,const char *format,...){
+    va_list args;va_start(args,format);int length=vsnprintf(out,capacity,format,args);va_end(args);
+    return length>=0&&(size_t)length<capacity;
+}
+
+static int gpm_safe_deb_name(const char *name){
+    if(!name||!islower((unsigned char)name[0])||strlen(name)>48)return 0;
+    for(const unsigned char*p=(const unsigned char*)name;*p;p++)
+        if(!(islower(*p)||isdigit(*p)||*p=='+'||*p=='.'||*p=='-'))return 0;
+    return 1;
+}
+
+static int gpm_safe_version(const char *version){
+    if(!version||!isdigit((unsigned char)version[0])||strlen(version)>32)return 0;
+    for(const unsigned char*p=(const unsigned char*)version;*p;p++)
+        if(!(isdigit(*p)||*p=='.'||*p=='+'||*p=='~'||*p=='-'))return 0;
+    return 1;
+}
+
+static int gpm_safe_entry(const char *entry){
+    if(!entry||!*entry||entry[0]=='/'||strstr(entry,"..")||strchr(entry,'\\'))return 0;
+    for(const unsigned char*p=(const unsigned char*)entry;*p;p++)
+        if(!(isalnum(*p)||*p=='_'||*p=='-'||*p=='.'||*p=='/'))return 0;
+    return 1;
+}
+
+static int gpm_has_stdlib(const char *path){
+    if(!gpm_is_directory(path))return 0;
+    char candidate[PATH_MAX];
+    if(!gpm_path_format(candidate,sizeof(candidate),"%s/__builtin__.gjs",path))return 0;
+    return access(candidate,R_OK)==0;
+}
+
+static int gpm_find_runtime_paths(char *runtime,size_t runtime_cap,char *share,size_t share_cap,char *native,size_t native_cap){
+#if defined(__linux__)
+    ssize_t n=readlink("/proc/self/exe",runtime,runtime_cap-1);
+    if(n<=0||(size_t)n>=runtime_cap)return 0;
+    runtime[n]=0;
+#else
+    (void)runtime;(void)runtime_cap;(void)share;(void)share_cap;(void)native;(void)native_cap;
+    return 0;
+#endif
+    char exe_dir[PATH_MAX];
+    snprintf(exe_dir,sizeof(exe_dir),"%s",runtime);
+    char *slash=strrchr(exe_dir,'/');
+    if(!slash)return 0;
+    *slash=0;
+    const char *custom=getenv("GOSCRIPT_SHARE_DIR");
+    if(gpm_has_stdlib(custom))snprintf(share,share_cap,"%s",custom);
+    else {
+        const char *candidates[]={
+            "./lib","../lib","../../lib","../share/goscript","../../share/goscript",
+            "/usr/local/share/goscript","/usr/share/goscript",
+            "/usr/local/lib/goscript","/usr/lib/goscript",NULL};
+        int found=0;
+        for(size_t i=0;candidates[i];i++){
+            char path[PATH_MAX];
+            if(candidates[i][0]=='/'){
+                if(!gpm_path_format(path,sizeof(path),"%s",candidates[i]))continue;
+            } else if(!gpm_path_format(path,sizeof(path),"%s/%s",exe_dir,candidates[i]))continue;
+            char resolved[PATH_MAX];
+            if(realpath(path,resolved)&&gpm_has_stdlib(resolved)){
+                snprintf(share,share_cap,"%s",resolved);found=1;break;
+            }
+        }
+        if(!found)return 0;
+    }
+    native[0]=0;
+    const char *native_candidates[]={
+        "../native","../lib/goscript","../../lib/goscript",
+        "/usr/local/lib/goscript","/usr/lib/goscript",NULL};
+    for(size_t i=0;native_candidates[i];i++){
+        char path[PATH_MAX];
+        if(native_candidates[i][0]=='/'){
+            if(!gpm_path_format(path,sizeof(path),"%s",native_candidates[i]))continue;
+        } else if(!gpm_path_format(path,sizeof(path),"%s/%s",exe_dir,native_candidates[i]))continue;
+        char resolved[PATH_MAX];
+        if(realpath(path,resolved)&&gpm_is_directory(resolved)){
+            snprintf(native,native_cap,"%s",resolved);break;
+        }
+    }
+    return 1;
+}
+
+static int gpm_make_parent(const char *path){
+    char *copy=strdup(nz(path));if(!copy)return 0;
+    char *slash=strrchr(copy,'/');
+    if(!slash){free(copy);return 1;}
+    if(slash==copy)slash[1]=0;else *slash=0;
+    int ok=gpm_mkdirs(copy);free(copy);return ok;
+}
+
+/* Build a Debian app bundle containing the GoScript runtime and standard
+ * library, so the installed app does not require a system GoScript install. */
+static int gpm_build_deb(const char *project,const char *entry,const char *name,const char *version,const char *output){
+#if !defined(__linux__)
+    (void)project;(void)entry;(void)name;(void)version;(void)output;
+    fprintf(stderr,"gscript build: Debian packages can only be produced on Linux for now\n");
+    return 0;
+#else
+    if(!project||!entry||!gpm_safe_deb_name(name)||
+       !gpm_safe_version(version)||!output||!*output){
+        fprintf(stderr,"gscript build: invalid project, entry, package name, version or output path\n");return 0;
+    }
+    char project_real[PATH_MAX],entry_real[PATH_MAX],relative_entry[PATH_MAX];
+    if(!realpath(project,project_real)){fprintf(stderr,"gscript build: project directory does not exist\n");return 0;}
+    const char *selected_entry=entry;
+    if(entry[0]=='/'){
+        if(!realpath(entry,entry_real)){fprintf(stderr,"gscript build: entry file does not exist\n");return 0;}
+        size_t root_len=strlen(project_real);
+        if(strncmp(entry_real,project_real,root_len)||entry_real[root_len]!='/'){
+            fprintf(stderr,"gscript build: entry must be inside the selected project directory\n");return 0;
+        }
+        snprintf(relative_entry,sizeof(relative_entry),"%s",entry_real+root_len+1);
+        selected_entry=relative_entry;
+    }
+    if(!gpm_safe_entry(selected_entry)){fprintf(stderr,"gscript build: use a relative entry path containing letters, numbers, dots, underscores or dashes\n");return 0;}
+    char source_entry[PATH_MAX];
+    if(snprintf(source_entry,sizeof(source_entry),"%s/%s",project_real,selected_entry)>=(int)sizeof(source_entry)||access(source_entry,R_OK)!=0){
+        fprintf(stderr,"gscript build: entry file does not exist in project: %s\n",entry);return 0;
+    }
+    char runtime[PATH_MAX],share[PATH_MAX],native[PATH_MAX];
+    if(!gpm_find_runtime_paths(runtime,sizeof(runtime),share,sizeof(share),native,sizeof(native))){
+        fprintf(stderr,"gscript build: cannot locate the GoScript runtime and standard library\n");return 0;
+    }
+    if(!gpm_make_parent(output)){fprintf(stderr,"gscript build: cannot create output directory\n");return 0;}
+    const char *tmp=getenv("TMPDIR");if(!tmp||!*tmp)tmp="/tmp";
+    char stage[PATH_MAX];
+    if(snprintf(stage,sizeof(stage),"%s/goscript-app-XXXXXX",tmp)>=(int)sizeof(stage)||!mkdtemp(stage)){
+        fprintf(stderr,"gscript build: cannot create temporary package directory\n");return 0;
+    }
+    if(chmod(stage,0755)!=0){gpm_remove_tree(stage);return 0;}
+    char path[PATH_MAX],app_root[PATH_MAX],project_root[PATH_MAX],runtime_root[PATH_MAX],share_root[PATH_MAX];
+    int ok=1;
+#define APP_PATH(dst,fmt,...) do{if(!gpm_path_format((dst),sizeof(dst),(fmt),__VA_ARGS__))ok=0;}while(0)
+    APP_PATH(path,"%s/DEBIAN",stage);if(ok&&!gpm_mkdirs(path))ok=0;
+    APP_PATH(app_root,"%s/opt/%s",stage,name);if(ok&&!gpm_mkdirs(app_root))ok=0;
+    APP_PATH(project_root,"%s/project",app_root);if(ok&&!gpm_copy_node(project,project_root))ok=0;
+    APP_PATH(path,"%s/project/.git",app_root);if(ok&&gpm_path_exists(path)&&!gpm_remove_tree(path))ok=0;
+    APP_PATH(path,"%s/project/build",app_root);if(ok&&gpm_path_exists(path)&&!gpm_remove_tree(path))ok=0;
+    APP_PATH(path,"%s/project/dist",app_root);if(ok&&gpm_path_exists(path)&&!gpm_remove_tree(path))ok=0;
+    APP_PATH(path,"%s/project/__gocache__",app_root);if(ok&&gpm_path_exists(path)&&!gpm_remove_tree(path))ok=0;
+    APP_PATH(path,"%s/project/node_modules",app_root);if(ok&&gpm_path_exists(path)&&!gpm_remove_tree(path))ok=0;
+    APP_PATH(runtime_root,"%s/runtime",app_root);if(ok&&!gpm_mkdirs(runtime_root))ok=0;
+    APP_PATH(path,"%s/gd",runtime_root);if(ok&&!gpm_copy_node(runtime,path))ok=0;
+    if(ok&&chmod(path,0755)!=0)ok=0;
+    APP_PATH(share_root,"%s/share",app_root);if(ok&&!gpm_copy_node(share,share_root))ok=0;
+    APP_PATH(path,"%s/share/__gocache__",app_root);if(ok&&gpm_path_exists(path)&&!gpm_remove_tree(path))ok=0;
+    if(ok&&native[0]){APP_PATH(path,"%s/share/native",app_root);if(!gpm_copy_node(native,path))ok=0;}
+    APP_PATH(path,"%s/launch",app_root);
+    char launcher[PATH_MAX*2];
+    snprintf(launcher,sizeof(launcher),"#!/bin/sh\nset -eu\nAPP_ROOT=\"${GOSCRIPT_APP_ROOT:-/opt/%s}\"\nexport GOSCRIPT_SHARE_DIR=\"$APP_ROOT/share\"\nexport GOSCRIPT_NATIVE_PATH=\"$APP_ROOT/share/native:$APP_ROOT/share\"\ncd \"$APP_ROOT/project\"\nexec \"$APP_ROOT/runtime/gd\" \"$APP_ROOT/project/%s\" \"$@\"\n",name,selected_entry);
+    if(ok&&!gpm_write_file(path,launcher))ok=0;
+    if(ok&&chmod(path,0755)!=0)ok=0;
+    APP_PATH(path,"%s/DEBIAN/control",stage);
+    char control[4096];
+    snprintf(control,sizeof(control),"Package: %s\nVersion: %s\nSection: devel\nPriority: optional\nArchitecture: amd64\nMaintainer: GoScript Application Builder <noreply@goscript.dev>\nDepends: libc6, libffi8, libreadline8, zlib1g, libqt6widgets6\nDescription: Standalone GoScript application %s\n Includes the GoScript runtime and standard library.\n",name,version,name);
+    if(ok&&!gpm_write_file(path,control))ok=0;
+    APP_PATH(path,"%s/usr/bin",stage);if(ok&&!gpm_mkdirs(path))ok=0;
+    APP_PATH(path,"%s/usr/bin/%s",stage,name);
+    if(ok){char link_target[PATH_MAX];snprintf(link_target,sizeof(link_target),"/opt/%s/launch",name);if(symlink(link_target,path)!=0)ok=0;}
+    APP_PATH(path,"%s/usr/share/applications",stage);if(ok&&!gpm_mkdirs(path))ok=0;
+    APP_PATH(path,"%s/usr/share/applications/%s.desktop",stage,name);
+    char desktop[2048];
+    snprintf(desktop,sizeof(desktop),"[Desktop Entry]\nType=Application\nName=%s\nComment=GoScript application\nExec=/usr/bin/%s\nTerminal=false\nCategories=Development;Utility;\n",name,name);
+    if(ok&&!gpm_write_file(path,desktop))ok=0;
+    struct utsname machine;
+    const char *arch="amd64";
+    if(uname(&machine)==0){
+        if(!strcmp(machine.machine,"aarch64"))arch="arm64";
+        else if(!strcmp(machine.machine,"i386")||!strcmp(machine.machine,"i686"))arch="i386";
+        else if(strstr(machine.machine,"armv7"))arch="armhf";
+    }
+    if(ok){
+        char updated[4096];snprintf(updated,sizeof(updated),"Package: %s\nVersion: %s\nSection: devel\nPriority: optional\nArchitecture: %s\nMaintainer: GoScript Application Builder <noreply@goscript.dev>\nDepends: libc6, libffi8, libreadline8, zlib1g, libqt6widgets6\nDescription: Standalone GoScript application %s\n Includes the GoScript runtime and standard library.\n",name,version,arch,name);
+        APP_PATH(path,"%s/DEBIAN/control",stage);if(!gpm_write_file(path,updated))ok=0;
+    }
+    if(ok){char *args[]={"dpkg-deb","--build","--root-owner-group",stage,(char*)output,NULL};if(gpm_run_wait(args)!=0)ok=0;}
+    if(!ok)fprintf(stderr,"gscript build: application packaging failed; check that dpkg-deb is installed and project files are readable\n");
+    gpm_remove_tree(stage);
+#undef APP_PATH
+    return ok;
+#endif
+}
+
+static int gpm_install_deb(const char *package_path){
+#if !defined(__linux__)
+    (void)package_path;
+    fprintf(stderr,"golem: Debian package installation is only available on Linux\n");
+    return 0;
+#else
+    if(!package_path||!*package_path){
+        fprintf(stderr,"golem: provide the path to a .deb package\n");
+        return 0;
+    }
+    char absolute[PATH_MAX];
+    if(!realpath(package_path,absolute)){
+        fprintf(stderr,"golem: package file does not exist: %s\n",package_path);
+        return 0;
+    }
+    size_t path_len=strlen(absolute);
+    struct stat info;
+    if(path_len<4||strcmp(absolute+path_len-4,".deb")||
+       stat(absolute,&info)!=0||!S_ISREG(info.st_mode)){
+        fprintf(stderr,"golem: expected an existing .deb file: %s\n",absolute);
+        return 0;
+    }
+    char *args[]={"apt-get","install","--",absolute,NULL};
+    fprintf(stderr,"golem: installing %s with apt-get; review and confirm the package transaction\n",absolute);
+    int status=gpm_run_wait(args);
+    if(status!=0){
+        fprintf(stderr,"golem: apt-get install failed with status %d; run with administrator privileges if required\n",status);
+        return 0;
+    }
+    return 1;
+#endif
+}
+
 static int gpm_make_executable(const char *path){return chmod(nz(path),0755)==0;}
 static int gpm_move(const char *from,const char *to){return rename(nz(from),nz(to))==0;}
 static int gpm_path_exists(const char *path){struct stat st;return path&&*path&&lstat(path,&st)==0;}
@@ -613,6 +871,9 @@ static int gpm_process_background(const char*program){if(!program||!*program)ret
 
 void register_gpm_functions(Environment *env){
 #define R(name,fn,ret,n,...) register_c_function(env,name,(void*)fn,ret,n,##__VA_ARGS__)
+ R("gs_compile_native",gpm_compile_native,"int",2,"string","string");
+ R("gs_build_deb",gpm_build_deb,"int",5,"string","string","string","string","string");
+ R("gs_install_deb",gpm_install_deb,"int",1,"string");
  R("gs_http_post_json",gpm_http_post_json,"string",3,"string","string","string");R("gs_http_post_multipart_file",gpm_http_upload,"int",7,"string","string","string","string","string","string","string");
  R("gs_json_quote",gpm_json_quote,"string",1,"string");R("gs_archive_build",gpm_archive_build,"int",2,"string","string");R("gs_manifest_get",gpm_manifest_get,"string",2,"string","string");R("gs_manifest_dependencies",gpm_manifest_dependencies,"string",1,"string");
  R("gs_fs_copy_tree",gpm_copy_tree,"int",2,"string","string");R("gs_fs_executable",gpm_make_executable,"int",1,"string");R("gs_fs_move",gpm_move,"int",2,"string","string");R("gs_fs_valid_component",gpm_valid_component,"int",1,"string");R("gs_fs_write_private",gpm_write_secret,"int",2,"string","string");R("gs_fs_list_dirs",gpm_list_packages,"string",1,"string");R("gs_prompt_secret",gpm_prompt_secret,"string",1,"string");

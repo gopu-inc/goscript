@@ -1,4 +1,5 @@
 CC = gcc
+CXX ?= g++
 CFLAGS ?= -Wall -g -O2
 CFLAGS += \
 	-I./src \
@@ -44,29 +45,42 @@ endif
 
 ifeq ($(UNAME_S),Darwin)
 	LIBFFI_PREFIX := $(shell brew --prefix libffi 2>/dev/null)
+	READLINE_PREFIX := $(shell brew --prefix readline 2>/dev/null)
 	ifneq ($(strip $(LIBFFI_PREFIX)),)
 		CFLAGS += -I$(LIBFFI_PREFIX)/include
-		LDFLAGS = -L$(LIBFFI_PREFIX)/lib -lm -lffi -lpthread -lz
-	else
-		LDFLAGS = -lm -lffi -lpthread -lz
+		LDFLAGS += -L$(LIBFFI_PREFIX)/lib
 	endif
+	ifneq ($(strip $(READLINE_PREFIX)),)
+		CFLAGS += -I$(READLINE_PREFIX)/include
+		LDFLAGS += -L$(READLINE_PREFIX)/lib
+	endif
+	LDFLAGS += -lm -lffi -lreadline -lpthread -lz
 else
-	LDFLAGS = -lm -ldl -lffi -lpthread -lz
+	LDFLAGS = -lm -ldl -lffi -lreadline -lpthread -lz
 endif
 
 BUILD_DIR = build
 OBJ_DIR = $(BUILD_DIR)/obj
 GEN_DIR = $(BUILD_DIR)/generated
 BIN_DIR = $(BUILD_DIR)/bin
+COVERAGE_DIR ?= build/coverage
 SCANNER_C = $(GEN_DIR)/scanner.c
 PARSER_C = $(GEN_DIR)/parser.c
 PARSER_H = $(GEN_DIR)/parser.h
 TARGET = $(BIN_DIR)/gd$(EXEEXT)
 ALIASES = $(BIN_DIR)/gbc$(EXEEXT) $(BIN_DIR)/gld$(EXEEXT)
+ifeq ($(UNAME_S),Darwin)
+	RT_NATIVE_TARGET = $(BUILD_DIR)/native/rt_native.dylib
+	RT_NATIVE_LINK = -dynamiclib
+else
+	RT_NATIVE_TARGET = $(BUILD_DIR)/native/rt_native.so
+	RT_NATIVE_LINK = -shared
+endif
 
 SOURCES = \
 	src/ast/ast.c \
 	src/bytecode/bytecode.c \
+	src/compiler/native_codegen.c \
 	src/gc/gc.c \
 	src/tensor.c \
 	src/nn.c \
@@ -74,6 +88,7 @@ SOURCES = \
 	src/hal/hal.c \
 	src/ffi/ffi_sandbox.c \
 	src/main.c \
+	src/repl.c \
 	src/lexer/token_cache.c \
 	src/interpreter/interpreter_env.c \
 	src/interpreter/interpreter_import.c \
@@ -93,7 +108,7 @@ INSTALL_ROOT = $(DESTDIR)$(PREFIX)
 
 CFLAGS += -I$(GEN_DIR)
 
-.PHONY: all all-binaries binaries gd gbc gld gpm test clean install standard-packages publish-standard-packages debug
+.PHONY: all all-binaries binaries gd gbc gld gpm rt rt-native gs-desktop test coverage clean install install-rt standard-packages publish-standard-packages debug
 
 all: binaries
 
@@ -107,6 +122,19 @@ gd: $(TARGET)
 gbc: $(BIN_DIR)/gbc$(EXEEXT)
 
 gld: $(BIN_DIR)/gld$(EXEEXT)
+
+rt rt-native: $(RT_NATIVE_TARGET)
+
+gs-desktop: $(TARGET) $(RT_NATIVE_TARGET)
+	PATH="$(CURDIR)/$(BIN_DIR):$$PATH" \
+	GOSCRIPT_NATIVE_PATH="$(CURDIR)/$(BUILD_DIR)/native" \
+		"$(TARGET)" apps/gs-desktop/main.gjs
+
+$(RT_NATIVE_TARGET): src/rt/rt_qt.cpp src/ffi/cgoscript.h
+	@pkg-config --exists Qt6Widgets || { echo "Qt6 Widgets development files are required to build Rt" >&2; exit 1; }
+	mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) -std=c++17 -Wall -Wextra -fPIC $(RT_NATIVE_LINK) -Isrc/ffi \
+		$$(pkg-config --cflags Qt6Widgets) $< -o $@ $$(pkg-config --libs Qt6Widgets)
 
 gpm:
 	$(MAKE) -C gpm
@@ -145,11 +173,41 @@ $(BIN_DIR)/gbc$(EXEEXT): $(TARGET) | $(BIN_DIR)
 $(BIN_DIR)/gld$(EXEEXT): $(TARGET) | $(BIN_DIR)
 	ln -sf $(notdir $(TARGET)) $@
 
-test: $(TARGET)
+test: $(TARGET) $(RT_NATIVE_TARGET)
+	bash tests/test_repl.sh "$(TARGET)"
+	GOSCRIPT_BIN="$(TARGET)" bash tests/test_golem_local_install.sh
 	GOSCRIPT_BIN="$(TARGET)" SKIP_BUILD=1 bash tests/run_tests.sh
 
+coverage:
+	@command -v gcov >/dev/null 2>&1 || { echo "gcov is required for the coverage report" >&2; exit 1; }
+	rm -rf "$(COVERAGE_DIR)"
+	$(MAKE) BUILD_DIR="$(COVERAGE_DIR)" \
+		CFLAGS="-Wall -Wextra -g -O0 --coverage -I./src -I./src/ast -I./src/interpreter -I./src/gc -I./src/vm -I./src/hal -I./src/ffi -I$(COVERAGE_DIR)/generated" \
+		LDFLAGS="$(LDFLAGS) --coverage" \
+		"$(COVERAGE_DIR)/bin/gd"
+	bash tests/test_repl.sh "$(COVERAGE_DIR)/bin/gd"
+	GOSCRIPT_BIN="$(COVERAGE_DIR)/bin/gd" GOSCRIPT_BUILD_DIR="$(COVERAGE_DIR)" GOSCRIPT_NATIVE_TEST_DIR="$(COVERAGE_DIR)/native" bash tests/test_golem_local_install.sh
+	GOSCRIPT_BIN="$(COVERAGE_DIR)/bin/gd" GOSCRIPT_BUILD_DIR="$(COVERAGE_DIR)" GOSCRIPT_NATIVE_TEST_DIR="$(COVERAGE_DIR)/native" SKIP_BUILD=1 bash tests/run_tests.sh
+	mkdir -p "$(COVERAGE_DIR)/report"
+	@set -eu; \
+	coverage_obj="$(CURDIR)/$(COVERAGE_DIR)/obj"; \
+	coverage_generated="$(CURDIR)/$(COVERAGE_DIR)/generated"; \
+	cd "$(COVERAGE_DIR)/report"; \
+	: > coverage-summary.txt; \
+	find "$$coverage_obj" -name '*.gcda' -print | sort | while IFS= read -r gcda; do \
+		object_path=$${gcda#"$$coverage_obj"/}; \
+		case "$$object_path" in \
+			parser.gcda) source="$$coverage_generated/parser.c" ;; \
+			scanner.gcda) source="$$coverage_generated/scanner.c" ;; \
+			*) source="$(CURDIR)/$${object_path%.gcda}.c" ;; \
+		esac; \
+		gcov --branch-probabilities --branch-counts --preserve-paths \
+			-o "$$gcda" "$$source" >> coverage-summary.txt; \
+	done
+	cat "$(COVERAGE_DIR)/report/coverage-summary.txt"
+
 clean:
-	rm -rf $(OBJ_DIR) $(GEN_DIR)
+	rm -rf $(OBJ_DIR) $(GEN_DIR) $(BUILD_DIR)/native $(COVERAGE_DIR)
 	rm -f $(TARGET) $(ALIASES)
 	rmdir $(BIN_DIR) 2>/dev/null || true
 	rm -f ast.o bytecode.o gc.o tensor.o nn.o vm.o hal.o ffi_sandbox.o \
@@ -157,13 +215,15 @@ clean:
 		interpreter_eval.o interpreter_net.o interpreter_gpm.o scanner.o parser.o
 	$(MAKE) -C gpm clean
 
-install: binaries
-	install -d $(INSTALL_ROOT)/bin $(INSTALL_ROOT)/lib/goscript $(INSTALL_ROOT)/share/goscript/golem
+install: binaries $(RT_NATIVE_TARGET)
+	install -d $(INSTALL_ROOT)/bin $(INSTALL_ROOT)/include/goscript $(INSTALL_ROOT)/lib/goscript $(INSTALL_ROOT)/share/goscript/golem
 	install -m 755 $(TARGET) $(INSTALL_ROOT)/bin/gd$(EXEEXT)
 	install -m 755 $(BIN_DIR)/gbc$(EXEEXT) $(INSTALL_ROOT)/bin/gbc$(EXEEXT)
 	install -m 755 $(BIN_DIR)/gld$(EXEEXT) $(INSTALL_ROOT)/bin/gld$(EXEEXT)
-	install -m 755 golem-launcher.sh $(INSTALL_ROOT)/bin/golem
-	install -m 644 golem-cli.gjs $(INSTALL_ROOT)/share/goscript/golem-cli.gjs
+	install -m 644 src/ffi/cgoscript.h $(INSTALL_ROOT)/include/goscript/cgoscript.h
+	install -m 755 $(RT_NATIVE_TARGET) $(INSTALL_ROOT)/lib/goscript/$(notdir $(RT_NATIVE_TARGET))
+	install -m 755 lib/golem/golem-launcher.sh $(INSTALL_ROOT)/bin/golem
+	install -m 644 lib/golem/golem-cli.gjs $(INSTALL_ROOT)/share/goscript/golem/golem-cli.gjs
 	install -m 755 install.sh $(INSTALL_ROOT)/share/goscript/install.sh
 	install -m 644 LICENSE $(INSTALL_ROOT)/share/goscript/LICENSE
 	install -m 644 magic/goscript $(INSTALL_ROOT)/share/goscript/goscript.magic
@@ -182,6 +242,10 @@ install: binaries
 	cp -R lib/. "$(INSTALL_ROOT)/share/goscript/"
 	@# Garder aussi la copie historique utilisée par les imports globaux.
 	cp -R lib/. "$(INSTALL_ROOT)/lib/goscript/"
+
+install-rt: $(RT_NATIVE_TARGET)
+	install -d $(INSTALL_ROOT)/lib/goscript
+	install -m 755 $(RT_NATIVE_TARGET) $(INSTALL_ROOT)/lib/goscript/$(notdir $(RT_NATIVE_TARGET))
 
 standard-packages: $(TARGET)
 	$(MAKE) -C packages/stdlib build

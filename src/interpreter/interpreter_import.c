@@ -17,7 +17,7 @@ extern void free_ast(ASTNode* node);
 extern int evaluate_statement(ASTNode* node, Environment* env, char* current_file);
 extern Value evaluate_expr(ASTNode* node, Environment* env);
 extern void interpret_program(ASTNode* program);
-extern void register_impl(char* struct_name, ASTNode* impl_node);
+extern void register_impl(char* struct_name, ASTNode* impl_node, Environment* closure);
 extern void env_set(Environment* env, char* name, Value value);
 extern Environment* create_env(Environment* parent);
 extern int yylineno;
@@ -132,6 +132,8 @@ static LoadedModule* create_module(const char* path, const char* name,
     mod->alias = alias ? strdup(alias) : NULL;
     mod->type = type;
     mod->parent = NULL;
+    mod->ast = NULL;
+    mod->native_handle = NULL;
     mod->submodules.list = NULL;
     mod->submodules.count = 0;
     mod->submodules.capacity = 0;
@@ -156,7 +158,9 @@ static void free_module(LoadedModule* mod) {
     if (mod->module_path) free(mod->module_path);
     if (mod->module_name) free(mod->module_name);
     if (mod->alias) free(mod->alias);
-    if (mod->env) free(mod->env);
+    free_env(mod->env);
+    free_ast(mod->ast);
+    if (mod->native_handle) dlclose(mod->native_handle);
     
     if (mod->submodules.list) {
         free(mod->submodules.list);
@@ -571,6 +575,7 @@ static LoadedModule* load_file_module(const char* full_path, const char* module_
     if (parse_result != 0 || !program_root) {
         fprintf(stderr, "[Goscript] Parse error in module: %s\n", module_name);
         mod->status = MODULE_STATUS_ERROR;
+        if (program_root && program_root != old_program_root) free_ast(program_root);
         program_root = old_program_root;  // <-- RESTAURER
         free(source);
         return NULL;
@@ -585,6 +590,7 @@ static LoadedModule* load_file_module(const char* full_path, const char* module_
     
     // Évaluer le contenu du module (remplit mod->env)
     ASTNode* module_ast = program_root;  // <-- GARDER UNE RÉFÉRENCE
+    mod->ast = module_ast;
     
     if (module_ast && module_ast->type == NODE_PROGRAM) {
         for (int i = 0; i < module_ast->program.statements->count; i++) {
@@ -664,7 +670,7 @@ static LoadedModule* load_file_module(const char* full_path, const char* module_
           
 case NODE_IMPL: {
     // 1. Enregistrer dans la table globale
-    register_impl(stmt->impl.name, stmt);
+    register_impl(stmt->impl.name, stmt, mod->env);
     
     // 2. Exporter chaque méthode comme fonction dans l'environnement
     if (stmt->impl.methods) {
@@ -783,6 +789,176 @@ static LoadedModule* load_package_module(const char* dir_path, const char* modul
     return mod;
 }
 
+static char* try_native_module_in_directory(const char* directory,
+                                           const char* module_path) {
+    static const char* suffixes[] = {".so", ".dylib", ".dll", NULL};
+    char candidate[PATH_MAX];
+    char real_path[PATH_MAX];
+
+    for (size_t i = 0; suffixes[i]; i++) {
+        snprintf(candidate, sizeof(candidate), "%s/%s%s",
+                 directory, module_path, suffixes[i]);
+        if (realpath(candidate, real_path)) return strdup(real_path);
+
+        snprintf(candidate, sizeof(candidate), "%s/lib%s%s",
+                 directory, module_path, suffixes[i]);
+        if (realpath(candidate, real_path)) return strdup(real_path);
+    }
+
+    return NULL;
+}
+
+static char* resolve_native_module_path(const char* import_path) {
+    char module_path[PATH_MAX];
+    module_name_to_path(import_path, module_path);
+
+    if (module_path[0] == '/') {
+        char* path = try_native_module_in_directory("/", module_path + 1);
+        if (path) return path;
+    }
+
+    const char* custom_share = getenv("GOSCRIPT_SHARE_DIR");
+    if (custom_share && *custom_share) {
+        char* found = try_native_module_in_directory(custom_share, module_path);
+        if (found) return found;
+    }
+
+    const char* search_paths[] = {
+        "./build/native", "./modules", "./lib", "../modules", "../lib",
+        "/usr/local/lib/goscript", "/usr/local/share/goscript",
+        "/usr/lib/goscript", "/usr/share/goscript", NULL
+    };
+
+    const char* custom_paths = getenv("GOSCRIPT_NATIVE_PATH");
+    if (custom_paths && *custom_paths) {
+        char* paths = strdup(custom_paths);
+        if (!paths) return NULL;
+        char* saveptr = NULL;
+        for (char* directory = strtok_r(paths, ":", &saveptr);
+             directory;
+             directory = strtok_r(NULL, ":", &saveptr)) {
+            if (!*directory) continue;
+            char* found = try_native_module_in_directory(directory, module_path);
+            if (found) {
+                free(paths);
+                return found;
+            }
+        }
+        free(paths);
+    }
+
+    for (size_t i = 0; search_paths[i]; i++) {
+        char* found = try_native_module_in_directory(search_paths[i], module_path);
+        if (found) return found;
+    }
+    return NULL;
+}
+
+static const char* native_type_name(GsType type) {
+    switch (type) {
+        case GS_TYPE_INT32: return "int";
+        case GS_TYPE_FLOAT: return "float";
+        case GS_TYPE_DOUBLE: return "double";
+        case GS_TYPE_STRING: return "string";
+        case GS_TYPE_VOID: return "void";
+        case GS_TYPE_BOOL: return "bool";
+        case GS_TYPE_POINTER: return "pointer";
+        case GS_TYPE_CALLBACK: return "callback";
+    }
+    return NULL;
+}
+
+static int native_register_function(void* module_context, const char* name,
+                                    void* function, GsType return_type,
+                                    size_t argument_count,
+                                    const GsType* argument_types) {
+    const char* return_name = native_type_name(return_type);
+    if (!return_name || argument_count > INT_MAX ||
+        (argument_count > 0 && !argument_types)) {
+        return 0;
+    }
+
+    const char** type_names = argument_count
+        ? malloc(argument_count * sizeof(*type_names))
+        : NULL;
+    if (argument_count && !type_names) return 0;
+
+    for (size_t i = 0; i < argument_count; i++) {
+        type_names[i] = native_type_name(argument_types[i]);
+        if (!type_names[i]) {
+            free(type_names);
+            return 0;
+        }
+    }
+
+    int registered = register_c_function_signature(
+        module_context, name, function, return_name,
+        (int)argument_count, type_names);
+    free(type_names);
+    return registered;
+}
+
+static int native_invoke_callback(void* module_context, void* callback) {
+    return invoke_goscript_callback(module_context, callback);
+}
+
+static const GsModuleAPI cgoscript_module_api = {
+    .abi_version = GOSCRIPT_MODULE_ABI_VERSION,
+    .struct_size = sizeof(GsModuleAPI),
+    .register_function = native_register_function,
+    .invoke_callback = native_invoke_callback
+};
+
+static LoadedModule* load_native_module(const char* full_path,
+                                       const char* module_name,
+                                       const char* alias) {
+    LoadedModule* existing = find_module_by_path(full_path);
+    if (existing) {
+        if (existing->status != MODULE_STATUS_LOADED) {
+            fprintf(stderr, "[Goscript] Native module is not fully loaded: %s\n",
+                    module_name);
+            return NULL;
+        }
+        existing->ref_count++;
+        return existing;
+    }
+
+    void* handle = dlopen(full_path, RTLD_NOW | RTLD_LOCAL);
+    if (!handle) {
+        fprintf(stderr, "[Goscript] Cannot load native module %s: %s\n",
+                full_path, dlerror());
+        return NULL;
+    }
+
+    dlerror();
+    GsModuleInitFn init = (GsModuleInitFn)dlsym(handle, GOSCRIPT_MODULE_INIT_SYMBOL);
+    const char* symbol_error = dlerror();
+    if (symbol_error || !init) {
+        fprintf(stderr, "[Goscript] Native module %s does not export %s: %s\n",
+                module_name, GOSCRIPT_MODULE_INIT_SYMBOL,
+                symbol_error ? symbol_error : "symbol not found");
+        dlclose(handle);
+        return NULL;
+    }
+
+    LoadedModule* mod = create_module(full_path, module_name, alias, MODULE_TYPE_NATIVE);
+    if (!mod) {
+        dlclose(handle);
+        return NULL;
+    }
+    mod->native_handle = handle;
+
+    if (init(&cgoscript_module_api, mod->env) != 0) {
+        fprintf(stderr, "[Goscript] Initialisation failed for native module %s\n",
+                module_name);
+        mod->status = MODULE_STATUS_ERROR;
+        return NULL;
+    }
+
+    mod->status = MODULE_STATUS_LOADED;
+    return mod;
+}
+
 // ==================== CHARGEMENT PRINCIPAL ====================
 
 LoadedModule* load_module(ModuleRegistry* reg, Environment* parent_env,
@@ -795,6 +971,11 @@ LoadedModule* load_module(ModuleRegistry* reg, Environment* parent_env,
     
     // 1. Résoudre le chemin
     char* full_path = resolve_module_path(current_file, import_path);
+    int is_native = 0;
+    if (!full_path) {
+        full_path = resolve_native_module_path(import_path);
+        is_native = full_path != NULL;
+    }
     if (!full_path) {
         fprintf(stderr, "\033[31m[Goscript] Erreur : module introuvable\033[0m\n");
         fprintf(stderr, "  Module  : \"%s\"\n", import_path);
@@ -809,7 +990,9 @@ LoadedModule* load_module(ModuleRegistry* reg, Environment* parent_env,
     struct stat st;
     LoadedModule* mod = NULL;
     
-    if (stat(full_path, &st) == 0) {
+    if (is_native) {
+        mod = load_native_module(full_path, import_path, alias);
+    } else if (stat(full_path, &st) == 0) {
         if (S_ISDIR(st.st_mode)) {
             mod = load_package_module(full_path, import_path, alias);
         } else {
@@ -916,7 +1099,9 @@ void dump_modules(void) {
         printf("║   Path:   %s\n", mod->module_path ? mod->module_path : "(null)");
         printf("║   Name:   %s\n", mod->module_name ? mod->module_name : "(null)");
         printf("║   Alias:  %s\n", mod->alias ? mod->alias : "(null)");
-        printf("║   Type:   %s\n", mod->type == MODULE_TYPE_FILE ? "FILE" : "PACKAGE");
+        const char* type_name = mod->type == MODULE_TYPE_FILE ? "FILE" :
+            mod->type == MODULE_TYPE_NATIVE ? "NATIVE" : "PACKAGE";
+        printf("║   Type:   %s\n", type_name);
         printf("║   Status: %d\n", mod->status);
         printf("║   RefCount: %d\n", mod->ref_count);
         printf("║   Submodules: %d\n", mod->submodules.count);

@@ -1,0 +1,123 @@
+{
+  "Main function": {
+    "prefix": "main",
+    "body": [
+      "fn main() {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Create a Goscript entry point"
+  },
+  "Function": {
+    "prefix": "fn",
+    "body": [
+      "fn ${1:name}(${2}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Declare a function"
+  },
+  "Public function": {
+    "prefix": "pubfn",
+    "body": [
+      "pub fn ${1:name}(${2}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Declare a public function"
+  },
+  "Async function": {
+    "prefix": "asyncfn",
+    "body": [
+      "async fn ${1:name}(${2}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Declare an asynchronous function"
+  },
+  "Mutable variable": {
+    "prefix": "lt",
+    "body": "lt ${1:name} = ${2:value}",
+    "description": "Declare a mutable variable"
+  },
+  "Constant": {
+    "prefix": "cn",
+    "body": "cn ${1:name} = ${2:value}",
+    "description": "Declare a constant"
+  },
+  "Mutable state": {
+    "prefix": "muts",
+    "body": "muts ${1:name} = ${2:value}",
+    "description": "Declare a mutable state variable"
+  },
+  "If statement": {
+    "prefix": "if",
+    "body": [
+      "if ${1:condition} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Create an if block"
+  },
+  "For loop": {
+    "prefix": "for",
+    "body": [
+      "for ${1:item} in ${2:items} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Iterate over a collection"
+  },
+  "While loop": {
+    "prefix": "while",
+    "body": [
+      "while ${1:condition} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Repeat while a condition is true"
+  },
+  "Try and catch": {
+    "prefix": "try",
+    "body": [
+      "try {",
+      "\t${1:body}",
+      "} catch (${2:error}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Handle an error with a catch block"
+  },
+  "With block": {
+    "prefix": "with",
+    "body": [
+      "with ${1:resource} as ${2:value} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Run a statement with a named resource"
+  },
+  "Struct": {
+    "prefix": "struct",
+    "body": [
+      "struct ${1:Name} {",
+      "\t${2:field}: ${3:type}",
+      "}"
+    ],
+    "description": "Declare a struct type"
+  },
+  "Match expression": {
+    "prefix": "match",
+    "body": [
+      "match ${1:value} {",
+      "\t${2:pattern} => ${3:result}",
+      "}"
+    ],
+    "description": "Match a value against cases"
+  },
+  "Print line": {
+    "prefix": "pln",
+    "body": "println(${1:value})",
+    "description": "Print a line"
+  }
+}

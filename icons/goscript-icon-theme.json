@@ -1,0 +1,12 @@
+{
+  "iconDefinitions": {
+    "_goscript": {
+      "iconPath": "./goscript.svg"
+    }
+  },
+  "fileExtensions": {
+    "gjs": "_goscript",
+    "gos": "_goscript",
+    "gscript": "_goscript"
+  }
+}

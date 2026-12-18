@@ -84,6 +84,7 @@ void yyerror(const char* msg);
 "packet"                { return TOKEN_PACKET; }
 ^[ \t]*"golem"/[ \t]+ { return TOKEN_GOLEM; }
 "struct"                { return TOKEN_STRUCT; }
+"class"                 { return TOKEN_STRUCT; }
 "enm"                   { return TOKEN_ENUM; }
 "impl"                  { return TOKEN_IMPL; }
 "match"                 { return TOKEN_MATCH; }

@@ -1,0 +1,13 @@
+**
+!package.json
+!extension.js
+!completion-data.js
+!language-configuration.json
+!LICENSE
+!syntaxes/goscript.tmLanguage.json
+!snippets/goscript.json
+!icons/goscript.png
+!icons/goscript.svg
+!icons/goscript-icon-theme.json
+**/node_modules/**
+**/readme.md

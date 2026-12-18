@@ -7,6 +7,7 @@
 # deviendront actives dès que Linguist connaîtra le langage.
 *.gjs linguist-language=Goscript linguist-detectable
 *.gos linguist-language=Goscript linguist-detectable
+*.gscript linguist-language=Goscript linguist-detectable
 
 # ============================================================
 # Fichiers générés ou tiers : exclus des statistiques et des diffs
@@ -40,10 +41,11 @@ genv/genv           linguist-vendored
 *.h    diff=cpp
 *.gjs  diff=goscript
 *.gos  diff=goscript
+*.gscript diff=goscript
 *.py   diff=python
 *.md   diff=markdown
 *.json diff=json
 *.yaml diff=yaml
 *.yml  diff=yaml
 *.sh   diff=shell
-golem-launcher.sh text eol=lf
+lib/golem/golem-launcher.sh text eol=lf

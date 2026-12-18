@@ -25,6 +25,7 @@ extern char* goscript_current_file;
 typedef struct {
     char* struct_name;
     ASTNode* impl_node;
+    Environment* closure;
 } ImplEntry;
 
 static ImplEntry* impl_table = NULL;
@@ -182,13 +183,12 @@ static void runtime_throw(const char* msg) {
 
 // Créer une promesse pour une commande shell
 Promise* create_promise(char* command) {
-    Promise* p = malloc(sizeof(Promise));
+    Promise* p = calloc(1, sizeof(Promise));
+    if (!p) return NULL;
     p->state = 0;  // pending
-    p->command = strdup(command);
+    p->command = command ? strdup(command) : NULL;
     p->pid = -1;
     p->pipe_fd = -1;
-    p->next = NULL;
-    memset(&p->result, 0, sizeof(Value));
     return p;
 }
 
@@ -244,7 +244,7 @@ Value builtin_await(Value* args, int arg_count) {
     
     // Si c'est une promesse
     if (args[0].type == VALUE_TYPE_PROMISE) {
-        Promise* p = (Promise*)args[0].int_val;
+        Promise* p = args[0].ptr_val;
         result = await_promise(p, NULL);
         return result;
     }
@@ -337,8 +337,45 @@ int poll_promise(Promise* p) {
     return 0;
 }
 
+static Value execute_async_function(Promise* promise) {
+    Value result = {0};
+    ASTNode* function = promise->function_node;
+    Environment* function_env = create_env(promise->closure);
+    g_return_value = (Value){0};
+
+    if (function->function.params) {
+        int count = function->function.params->count;
+        for (int i = 0; i < count && i < promise->arg_count; i++) {
+            ASTNode* param = function->function.params->nodes[i];
+            env_set(function_env, param->identifier.name, promise->args[i]);
+        }
+    }
+
+    promise->state = 1;
+    for (int i = 0; i < function->function.body->count; i++) {
+        ASTNode* stmt = function->function.body->nodes[i];
+        if (stmt->type == NODE_RETURN) {
+            result = evaluate_expr(stmt->return_stmt.value, function_env);
+            break;
+        }
+        if (evaluate_statement(stmt, function_env, NULL) == 1) {
+            result = g_return_value;
+            break;
+        }
+    }
+    free(function_env);
+    promise->result = result;
+    return result;
+}
+
 // Attendre une promesse
 Value await_promise(Promise* p, Environment* env) {
+    (void)env;
+    if (!p) return (Value){0};
+    if (p->function_node) {
+        if (p->state == 0) return execute_async_function(p);
+        return p->result;
+    }
     // Boucle d'attente non-bloquante
     while (p->state == 0) {
         poll_promise(p);
@@ -407,7 +444,7 @@ Value async_curl(char* url, Environment* env) {
     
     Value result;
     result.type = VALUE_TYPE_PROMISE;
-    result.int_val = (int)p;
+    result.ptr_val = p;
     return result;
 }
 
@@ -422,7 +459,7 @@ Value async_wget(char* url, char* output, Environment* env) {
     
     Value result;
     result.type = VALUE_TYPE_PROMISE;
-    result.int_val = (int)p;
+    result.ptr_val = p;
     return result;
 }
 
@@ -433,18 +470,19 @@ Value async_tar(char* flags, char* archive, Environment* env) {
     
     Value result;
     result.type = VALUE_TYPE_PROMISE;
-    result.int_val = (int)p;
+    result.ptr_val = p;
     return result;
 }
 
 // Enregistrer une implémentation
-void register_impl(char* struct_name, ASTNode* impl_node) {
+void register_impl(char* struct_name, ASTNode* impl_node, Environment* closure) {
     if (impl_count >= impl_capacity) {
         impl_capacity = impl_capacity == 0 ? 10 : impl_capacity * 2;
         impl_table = realloc(impl_table, impl_capacity * sizeof(ImplEntry));
     }
     impl_table[impl_count].struct_name = strdup(struct_name);
     impl_table[impl_count].impl_node = impl_node;
+    impl_table[impl_count].closure = closure;
     impl_count++;
 }
 void dump_module_env(LoadedModule* mod) {
@@ -461,6 +499,15 @@ ASTNode* find_impl(const char* struct_name) {
     for (int i = 0; i < impl_count; i++) {
         if (strcmp(impl_table[i].struct_name, struct_name) == 0) {
             return impl_table[i].impl_node;
+        }
+    }
+    return NULL;
+}
+
+static Environment* find_impl_closure(const char* struct_name) {
+    for (int i = 0; i < impl_count; i++) {
+        if (strcmp(impl_table[i].struct_name, struct_name) == 0) {
+            return impl_table[i].closure;
         }
     }
     return NULL;
@@ -501,66 +548,6 @@ void init_libc() {
     }
 }
 
-// Fonction pour appeler une fonction C via FFI
-Value call_c_function_ffi(void* func_ptr, Value* args, int arg_count, ffi_type* ret_type, ffi_type** arg_types) {
-    Value result = {0};
-    
-    if (!func_ptr) {
-        fprintf(stderr, "Error: NULL function pointer\n");
-        return result;
-    }
-    
-    // Préparer la CIF (Call Interface)
-    ffi_cif cif;
-    ffi_status status = ffi_prep_cif(&cif, FFI_DEFAULT_ABI, arg_count, ret_type, arg_types);
-    
-    if (status != FFI_OK) {
-        fprintf(stderr, "Error: ffi_prep_cif failed with status %d\n", status);
-        return result;
-    }
-    
-    // Préparer les valeurs
-    void** values = malloc(arg_count * sizeof(void*));
-    void* ret_val = malloc(32);
-    
-    for (int i = 0; i < arg_count; i++) {
-        switch (args[i].type) {
-            case 0: values[i] = &args[i].int_val; break;
-            case 1: values[i] = &args[i].float_val; break;
-            case 2: values[i] = &args[i].string_val; break;
-            case 3: values[i] = &args[i].bool_val; break;
-            default: values[i] = NULL;
-        }
-    }
-    
-    ffi_call(&cif, FFI_FN(func_ptr), ret_val, values);
-    
-    if (ret_type == &ffi_type_sint32 || ret_type == &ffi_type_sint) {
-        result.type = 0;
-        result.int_val = *(int*)ret_val;
-    } else if (ret_type == &ffi_type_sint64) {
-        result.type = 0;
-        result.int_val = *(long long*)ret_val;
-    } else if (ret_type == &ffi_type_float) {
-        result.type = 1;
-        result.float_val = *(float*)ret_val;
-    } else if (ret_type == &ffi_type_double) {
-        result.type = 1;
-        result.float_val = *(double*)ret_val;
-    } else if (ret_type == &ffi_type_pointer) {
-        result.type = 2;
-        char* str = *(char**)ret_val;
-        result.string_val = str ? strdup(str) : strdup("");
-    } else if (ret_type == &ffi_type_void) {
-        result.type = 0;
-        result.int_val = 0;
-    }
-    
-    free(values);
-    free(ret_val);
-    return result;
-}
-
 // Fonction pour appeler puts
 Value call_puts(Value* args, int arg_count) {
     Value result = {0};
@@ -586,6 +573,7 @@ void print_value(Value val, int newline) {
         case 1: printf("%f", val.float_val); break;
         case 2: printf("%s", val.string_val); break;
         case 3: printf("%s", val.bool_val ? "true" : "false"); break;
+        case VALUE_TYPE_POINTER: printf("<native pointer>"); break;
         case 8: {
             // Tableau
             printf("[");
@@ -1151,21 +1139,23 @@ void register_native_c_functions(Environment* env) {
     // PUTS & PUTCHAR (wrapper functions)
     // ============================================
     
-    Value puts_func;
+    Value puts_func = {0};
     puts_func.type = 5;
     puts_func.cfunc_val.func_ptr = (void*)call_puts;
     puts_func.cfunc_val.ret_type = &ffi_type_sint32;
     puts_func.cfunc_val.arg_count = 1;
+    puts_func.cfunc_val.arg_is_callback = NULL;
     puts_func.cfunc_val.arg_types = malloc(sizeof(ffi_type*));
     puts_func.cfunc_val.arg_types[0] = &ffi_type_pointer;
     ffi_prep_cif(&puts_func.cfunc_val.cif, FFI_DEFAULT_ABI, 1, &ffi_type_sint32, (ffi_type*[]){&ffi_type_pointer});
     env_set(env, "puts", puts_func);
     
-    Value putchar_func;
+    Value putchar_func = {0};
     putchar_func.type = 5;
     putchar_func.cfunc_val.func_ptr = (void*)call_putchar;
     putchar_func.cfunc_val.ret_type = &ffi_type_sint32;
     putchar_func.cfunc_val.arg_count = 1;
+    putchar_func.cfunc_val.arg_is_callback = NULL;
     putchar_func.cfunc_val.arg_types = malloc(sizeof(ffi_type*));
     putchar_func.cfunc_val.arg_types[0] = &ffi_type_sint32;
     ffi_prep_cif(&putchar_func.cfunc_val.cif, FFI_DEFAULT_ABI, 1, &ffi_type_sint32, (ffi_type*[]){&ffi_type_sint32});
@@ -1177,7 +1167,9 @@ ASTNode* find_method(ASTNode* impl_node, char* method_name) {
     
     for (int i = 0; i < impl_node->impl.methods->count; i++) {
         ASTNode* method = impl_node->impl.methods->nodes[i];
-        if (method->type == NODE_FUNCTION && 
+        if ((method->type == NODE_FUNCTION ||
+             method->type == NODE_PUBLIC_FUNCTION ||
+             method->type == NODE_ASYNC_FUNCTION) &&
             strcmp(method->function.name, method_name) == 0) {
             return method;
         }
@@ -1258,7 +1250,10 @@ Value call_method(Value* obj, char* method_name, ASTNodeList* args, Environment*
     ASTNode* method = find_method(impl_node, method_name);
     if (!method) return result;
     
-    Environment* method_env = create_env(env);
+    Environment* method_env = create_env(find_impl_closure(obj->struct_val.struct_name));
+    if (!method_env->parent) {
+        method_env->parent = env;
+    }
     env_set(method_env, "self", *obj);
     env_set(method_env, "this", *obj);
     
@@ -2143,8 +2138,9 @@ case NODE_AWAIT: {
     Value val = evaluate_expr(node->await.expr, env);
     
     if (val.type == VALUE_TYPE_PROMISE) {
-        Promise* p = (Promise*)val.int_val;
+        Promise* p = val.ptr_val;
         result = await_promise(p, env);
+        free(p->args);
         free(p->command);
         free(p);
     } else if (val.type == 2 && val.string_val) {
@@ -2169,7 +2165,7 @@ case NODE_AWAIT_BLOCK: {
     }
     
     result.type = VALUE_TYPE_PROMISE;
-    result.int_val = (int)p;
+    result.ptr_val = p;
     break;
 }
 
@@ -2208,7 +2204,7 @@ case NODE_SPAWN: {
     }
     
     result.type = VALUE_TYPE_PROMISE;
-    result.int_val = (int)p;
+    result.ptr_val = p;
     break;
 }
 
@@ -2380,39 +2376,62 @@ case NODE_METHOD_CALL: {
             ASTNode* method = find_method(impl_node, method_name);
             if (method) {
                 method_found = 1;
-                Environment* method_env = create_env(env);
-                
-                // Lier self/this et les paramètres
-                env_set(method_env, "self", obj);
-                env_set(method_env, "this", obj);
-                
-                if (method->function.params && method->function.params->count > 0) {
-                    // Premier paramètre = self
-                    ASTNode* first_param = method->function.params->nodes[0];
-                    env_set(method_env, first_param->identifier.name, obj);
-                    
-                    // Paramètres supplémentaires
-                    if (node->method_call.args) {
-                        for (int i = 0; i < node->method_call.args->count && 
-                             (i + 1) < method->function.params->count; i++) {
-                            Value arg_val = evaluate_expr(node->method_call.args->nodes[i], env);
-                            ASTNode* param = method->function.params->nodes[i + 1];
-                            env_set(method_env, param->identifier.name, arg_val);
+                if (method->type == NODE_ASYNC_FUNCTION) {
+                    Promise* promise = create_promise(NULL);
+                    int arg_count = method->function.params ? method->function.params->count : 0;
+                    if (!promise || (arg_count && !(promise->args = calloc((size_t)arg_count, sizeof(Value))))) {
+                        free(promise);
+                        fprintf(stderr, "Error: unable to create async method task\n");
+                        return result;
+                    }
+                    promise->function_node = method;
+                    promise->closure = find_impl_closure(obj.struct_val.struct_name);
+                    promise->arg_count = arg_count;
+                    if (arg_count > 0) promise->args[0] = obj;
+                    for (int i = 1; i < arg_count && node->method_call.args &&
+                         i - 1 < node->method_call.args->count; i++) {
+                        promise->args[i] = evaluate_expr(node->method_call.args->nodes[i - 1], env);
+                    }
+                    result.type = VALUE_TYPE_PROMISE;
+                    result.ptr_val = promise;
+                } else {
+                    Environment* method_env = create_env(find_impl_closure(obj.struct_val.struct_name));
+                    if (!method_env->parent) {
+                        method_env->parent = env;
+                    }
+
+                    env_set(method_env, "self", obj);
+                    env_set(method_env, "this", obj);
+
+                    if (method->function.params && method->function.params->count > 0) {
+                        ASTNode* first_param = method->function.params->nodes[0];
+                        env_set(method_env, first_param->identifier.name, obj);
+
+                        if (node->method_call.args) {
+                            for (int i = 0; i < node->method_call.args->count &&
+                                 (i + 1) < method->function.params->count; i++) {
+                                Value arg_val = evaluate_expr(node->method_call.args->nodes[i], env);
+                                ASTNode* param = method->function.params->nodes[i + 1];
+                                env_set(method_env, param->identifier.name, arg_val);
+                            }
                         }
                     }
-                }
-                
-                // Exécuter le corps de la méthode
-                for (int i = 0; i < method->function.body->count; i++) {
-                    ASTNode* stmt = method->function.body->nodes[i];
-                    if (stmt->type == NODE_RETURN) {
-                        result = evaluate_expr(stmt->return_stmt.value, method_env);
-                        break;
-                    } else {
-                        evaluate_statement(stmt, method_env, NULL);
+
+                    for (int i = 0; i < method->function.body->count; i++) {
+                        ASTNode* stmt = method->function.body->nodes[i];
+                        if (stmt->type == NODE_RETURN) {
+                            result = evaluate_expr(stmt->return_stmt.value, method_env);
+                            break;
+                        } else {
+                            int return_status = evaluate_statement(stmt, method_env, NULL);
+                            if (return_status == 1) {
+                                result = g_return_value;
+                                break;
+                            }
+                        }
                     }
+                    free(method_env);
                 }
-                free(method_env);
             }
         }
         
@@ -2510,20 +2529,14 @@ case NODE_METHOD_CALL: {
                     }
                     
                     // Appeler via FFI
-                    result = call_c_function_ffi(
-                        func->cfunc_val.func_ptr, 
-                        args, 
-                        arg_count, 
-                        func->cfunc_val.ret_type, 
-                        func->cfunc_val.arg_types
-                    );
+                    result = call_c_function_ffi(func, args, arg_count);
                     
                     free(args);
                 }
                 // ============ PROMESSE (type 11) ============
                 else if (func->type == VALUE_TYPE_PROMISE) {
                     // Une promesse comme méthode ? Traiter comme une exécution async
-                    Promise* p = (Promise*)func->int_val;
+                    Promise* p = func->ptr_val;
                     result = await_promise(p, env);
                 }
                 // ============ FUTUR (type 12) ============
@@ -2656,13 +2669,7 @@ case NODE_METHOD_CALL: {
                     }
                 }
                 
-                result = call_c_function_ffi(
-                    func->cfunc_val.func_ptr, 
-                    args, 
-                    arg_count, 
-                    func->cfunc_val.ret_type, 
-                    func->cfunc_val.arg_types
-                );
+                result = call_c_function_ffi(func, args, arg_count);
                 free(args);
             }
             // ============ VALEUR DIRECTE ============
@@ -2761,18 +2768,12 @@ case NODE_METHOD_CALL: {
                     }
                 }
                 
-                result = call_c_function_ffi(
-                    func->cfunc_val.func_ptr, 
-                    args, 
-                    arg_count, 
-                    func->cfunc_val.ret_type, 
-                    func->cfunc_val.arg_types
-                );
+                result = call_c_function_ffi(func, args, arg_count);
                 free(args);
             }
             // ============ PROMESSE (type 11) ============
             else if (func->type == VALUE_TYPE_PROMISE) {
-                Promise* p = (Promise*)func->int_val;
+                Promise* p = func->ptr_val;
                 result = await_promise(p, env);
             }
             // ============ FUTUR (type 12) ============
@@ -2962,6 +2963,26 @@ case NODE_METHOD_CALL: {
     char* func_name = node->call.callee->identifier.name;
     Value* func = env_get(env, func_name);
 
+    if (func && func->type == 4 && func->func_val.node &&
+        func->func_val.node->type == NODE_ASYNC_FUNCTION) {
+        Promise* promise = create_promise(NULL);
+        int arg_count = node->call.args ? node->call.args->count : 0;
+        if (!promise || (arg_count && !(promise->args = calloc((size_t)arg_count, sizeof(Value))))) {
+            free(promise);
+            fprintf(stderr, "Error: unable to create async function task\n");
+            return result;
+        }
+        promise->function_node = func->func_val.node;
+        promise->closure = func->func_val.closure;
+        promise->arg_count = arg_count;
+        for (int i = 0; i < arg_count; i++) {
+            promise->args[i] = evaluate_expr(node->call.args->nodes[i], env);
+        }
+        result.type = VALUE_TYPE_PROMISE;
+        result.ptr_val = promise;
+        return result;
+    }
+
     /* open(path) reads and closes the file before returning its contents. */
     if (strcmp(func_name, "open") == 0) {
         if (!node->call.args || (node->call.args->count != 1 && node->call.args->count != 2)) {
@@ -3061,8 +3082,7 @@ case NODE_METHOD_CALL: {
         for (int i = 0; i < arg_count; i++) {
             args[i] = evaluate_expr(node->call.args->nodes[i], env);
         }
-        result = call_c_function_ffi(func->cfunc_val.func_ptr, args, arg_count,
-                                     func->cfunc_val.ret_type, func->cfunc_val.arg_types);
+        result = call_c_function_ffi(func, args, arg_count);
         free(args);
     } 
     // Gestion des lambdas
@@ -3532,30 +3552,28 @@ case NODE_MATCH: {
             return 0;
     }
 }
-void init_interpreter() {
-    init_libc();
-}
-void interpret_program(ASTNode* program) {
+struct InterpreterSession {
+    Environment* global;
+    ASTNode** programs;
+    size_t program_count;
+    size_t program_capacity;
+};
+
+static Environment* create_global_environment(void) {
     Environment* global = create_env(NULL);
+    if (!global) return NULL;
+
     init_interpreter();
     register_native_c_functions(global);
     register_net_functions(global);
     register_gpm_functions(global);
-    
-    // ============================================
-    // CHARGEMENT AUTOMATIQUE DU MODULE BUILTIN
-    // ============================================
+
     ModuleRegistry* reg = get_module_registry();
-    
     char* builtin_path = resolve_module_path(NULL, "__builtin__");
-    if (!builtin_path) {
-        builtin_path = resolve_module_path(NULL, "./lib/__builtin__");
-    }
-    
+    if (!builtin_path) builtin_path = resolve_module_path(NULL, "./lib/__builtin__");
+
     if (builtin_path) {
-        LoadedModule* builtin = load_module(
-            reg, global, builtin_path, "__builtin__", NULL, NULL
-        );
+        LoadedModule* builtin = load_module(reg, global, builtin_path, "__builtin__", NULL, NULL);
         if (builtin && builtin->env) {
             for (int i = 0; i < builtin->env->var_count; i++) {
                 env_set(global, builtin->env->vars[i].name, builtin->env->vars[i].value);
@@ -3563,47 +3581,96 @@ void interpret_program(ASTNode* program) {
         }
         free(builtin_path);
     }
-    
-    // ============================================
-    // INJECTER LES ARGUMENTS CLI DANS L'ENVIRONNEMENT GLOBAL
-    // ============================================
-    Value global_args_val;
-    global_args_val.type = 8; // Type tableau
+
+    Value global_args_val = {0};
+    global_args_val.type = 8;
     global_args_val.array_val.count = goscript_argc;
-    
     if (goscript_argc > 0) {
         ASTNodeList* args_list = create_node_list();
         for (int i = 0; i < goscript_argc; i++) {
-            ASTNode* arg_node = create_string_node(goscript_argv[i]);
-            add_to_node_list(args_list, arg_node);
+            add_to_node_list(args_list, create_string_node(goscript_argv[i]));
         }
         global_args_val.array_val.elements = args_list;
-    } else {
-        global_args_val.array_val.elements = NULL;
     }
     env_set(global, "ARGV", global_args_val);
-    
-    // ============================================
-    // ENREGISTREMENT DES STRUCTURES ET FONCTIONS
-    // ============================================
-    
-    // 1. Enregistrer les fonctions
-    for (int i = 0; i < program->program.statements->count; i++) {
-        ASTNode* stmt = program->program.statements->nodes[i];
-        if (stmt->type == NODE_FUNCTION || stmt->type == NODE_PUBLIC_FUNCTION) {
-            Value func_val;
+    return global;
+}
+
+InterpreterSession* interpreter_session_create(void) {
+    InterpreterSession* session = calloc(1, sizeof(*session));
+    if (!session) return NULL;
+    session->global = create_global_environment();
+    if (!session->global) {
+        free(session);
+        return NULL;
+    }
+    return session;
+}
+
+static Value execute_goscript_callback(Value callback) {
+    Value result = {0};
+    Environment* closure = NULL;
+    ASTNodeList* body = NULL;
+
+    if (callback.type == 4 && callback.func_val.node) {
+        closure = callback.func_val.closure;
+        body = callback.func_val.node->function.body;
+    } else if (callback.type == 9 && callback.lambda_val.node &&
+               callback.lambda_val.node->type == NODE_LAMBDA) {
+        closure = callback.lambda_val.closure;
+        body = callback.lambda_val.node->lambda.body;
+    } else {
+        return result;
+    }
+
+    Environment* callback_env = create_env(closure);
+    if (!callback_env) return result;
+    for (int i = 0; body && i < body->count; i++) {
+        ASTNode* statement = body->nodes[i];
+        if (statement->type == NODE_RETURN) {
+            result = evaluate_expr(statement->return_stmt.value, callback_env);
+            break;
+        }
+        int status = evaluate_statement(statement, callback_env, NULL);
+        if (status == 1) {
+            result = g_return_value;
+            break;
+        }
+        if (status == 2) break;
+    }
+    free_env(callback_env);
+    return result;
+}
+
+int invoke_goscript_callback(void* module_context, void* callback) {
+    GsCallbackHandle* handle = callback;
+    if (!module_context || !handle || handle->owner != module_context) return 0;
+    execute_goscript_callback(handle->callback);
+    return 1;
+}
+
+
+static void execute_program_in_session(InterpreterSession* session, ASTNode* program,
+                                       char* current_file, int invoke_main) {
+    Environment* global = session->global;
+    ASTNodeList* statements = program->program.statements;
+
+    for (int i = 0; i < statements->count; i++) {
+        ASTNode* stmt = statements->nodes[i];
+        if (stmt->type == NODE_FUNCTION || stmt->type == NODE_PUBLIC_FUNCTION ||
+            stmt->type == NODE_ASYNC_FUNCTION) {
+            Value func_val = {0};
             func_val.type = 4;
             func_val.func_val.node = stmt;
             func_val.func_val.closure = global;
             env_set(global, stmt->function.name, func_val);
         }
     }
-    
-    // 2. Enregistrer les structures
-    for (int i = 0; i < program->program.statements->count; i++) {
-        ASTNode* stmt = program->program.statements->nodes[i];
+
+    for (int i = 0; i < statements->count; i++) {
+        ASTNode* stmt = statements->nodes[i];
         if (stmt->type == NODE_STRUCT) {
-            Value struct_val;
+            Value struct_val = {0};
             struct_val.type = 6;
             struct_val.struct_val.struct_name = strdup(stmt->struct_def.name);
             struct_val.struct_val.fields = NULL;
@@ -3611,74 +3678,115 @@ void interpret_program(ASTNode* program) {
             env_set(global, stmt->struct_def.name, struct_val);
         }
     }
-    
-    // 3. Enregistrer les implémentations
-    for (int i = 0; i < program->program.statements->count; i++) {
-        ASTNode* stmt = program->program.statements->nodes[i];
-        if (stmt->type == NODE_IMPL) {
-            register_impl(stmt->impl.name, stmt);
-        }
+
+    for (int i = 0; i < statements->count; i++) {
+        ASTNode* stmt = statements->nodes[i];
+        if (stmt->type == NODE_IMPL) register_impl(stmt->impl.name, stmt, global);
     }
-    
-    // 4. Exécuter les imports
-    for (int i = 0; i < program->program.statements->count; i++) {
-        ASTNode* stmt = program->program.statements->nodes[i];
+
+    for (int i = 0; i < statements->count; i++) {
+        ASTNode* stmt = statements->nodes[i];
         if (stmt->type == NODE_IMPORT) {
-            evaluate_statement(stmt, global, goscript_current_file);
+            evaluate_statement(stmt, global, current_file);
         }
     }
-    
-    // ============================================
-    // EXÉCUTION DU PROGRAMME
-    // ============================================
-    
-    // 5. Chercher la fonction main
+
     ASTNode* main_func = NULL;
-    for (int i = 0; i < program->program.statements->count; i++) {
-        ASTNode* stmt = program->program.statements->nodes[i];
-        if (stmt->type == NODE_FUNCTION && strcmp(stmt->function.name, "main") == 0) {
-            main_func = stmt;
-            break;
+    if (invoke_main) {
+        for (int i = 0; i < statements->count; i++) {
+            ASTNode* stmt = statements->nodes[i];
+            if (stmt->type == NODE_FUNCTION && strcmp(stmt->function.name, "main") == 0) {
+                main_func = stmt;
+                break;
+            }
         }
     }
-    
-    // 6. Exécuter le programme
+
     if (main_func) {
         Environment* main_env = create_env(global);
-        
-        // Les arguments 'args' sont déjà dans global, donc accessibles via main_env
-        
         for (int i = 0; i < main_func->function.body->count; i++) {
             int ret = evaluate_statement(main_func->function.body->nodes[i], main_env, NULL);
             if (ret) break;
         }
-        free(main_env);
-    } else {
-        // ============================================
-        // Exécuter TOUS les statements du niveau global
-        // ============================================
-        for (int i = 0; i < program->program.statements->count; i++) {
-            ASTNode* stmt = program->program.statements->nodes[i];
-            
-            // Ignorer les déclarations déjà traitées (fonctions, structs, impls, imports)
-            switch (stmt->type) {
-                case NODE_FUNCTION:
-                case NODE_PUBLIC_FUNCTION:
-                case NODE_STRUCT:
-                case NODE_IMPL:
-                case NODE_IMPORT:
-                    // Déjà traités lors de la phase d'enregistrement
-                    break;
-                    
-                default:
-                    // Exécuter : LET, CONST, MUTS, EXPR_STMT, IF, FOR, etc.
-                    evaluate_statement(stmt, global, NULL);
-                    break;
-            }
+        free_env(main_env);
+        return;
+    }
+
+    for (int i = 0; i < statements->count; i++) {
+        ASTNode* stmt = statements->nodes[i];
+        switch (stmt->type) {
+            case NODE_FUNCTION:
+            case NODE_PUBLIC_FUNCTION:
+            case NODE_ASYNC_FUNCTION:
+            case NODE_STRUCT:
+            case NODE_IMPL:
+            case NODE_IMPORT:
+                break;
+            default:
+                evaluate_statement(stmt, global, NULL);
+                break;
         }
     }
-    
-    free(global);
+}
+
+int interpreter_session_execute(InterpreterSession* session, ASTNode* program, char* current_file) {
+    if (!session || !session->global || !program || program->type != NODE_PROGRAM) return 1;
+
+    if (session->program_count == session->program_capacity) {
+        size_t capacity = session->program_capacity ? session->program_capacity * 2 : 8;
+        ASTNode** programs = realloc(session->programs, capacity * sizeof(*programs));
+        if (!programs) return 1;
+        session->programs = programs;
+        session->program_capacity = capacity;
+    }
+    session->programs[session->program_count++] = program;
+    execute_program_in_session(session, program, current_file, 0);
+    return 0;
+}
+
+static void clear_interpreter_session(InterpreterSession* session) {
+    free_env(session->global);
+    session->global = NULL;
+
+    free_impl_table();
+    free_module_registry(module_registry);
+    module_registry = NULL;
+
+    for (size_t i = 0; i < session->program_count; i++) {
+        free_ast(session->programs[i]);
+    }
+    free(session->programs);
+    session->programs = NULL;
+    session->program_count = 0;
+    session->program_capacity = 0;
+}
+
+int interpreter_session_reset(InterpreterSession* session) {
+    if (!session) return 1;
+    clear_interpreter_session(session);
+    session->global = create_global_environment();
+    return session->global ? 0 : 1;
+}
+
+void interpreter_session_destroy(InterpreterSession* session) {
+    if (!session) return;
+    clear_interpreter_session(session);
+    free(session);
+}
+
+void init_interpreter(void) {
+    init_libc();
+}
+
+void interpret_program(ASTNode* program) {
+    if (!program || program->type != NODE_PROGRAM) return;
+    InterpreterSession* session = interpreter_session_create();
+    if (!session) {
+        fprintf(stderr, "Error: could not initialize interpreter session\n");
+        return;
+    }
+    execute_program_in_session(session, program, goscript_current_file, 1);
+    interpreter_session_destroy(session);
 }
 // ==================== NETTOYAGE DE LA MÉMOIRE ====================
 

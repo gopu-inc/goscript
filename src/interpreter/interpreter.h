@@ -7,6 +7,7 @@
 #include <stdarg.h>
 #include <dlfcn.h>
 #include <ffi.h>
+#include "../ffi/cgoscript.h"
 #include "../ast/ast.h"
 #include <setjmp.h>
 
@@ -45,9 +46,12 @@ struct {
             void* func_ptr;
             ffi_cif cif;
             ffi_type** arg_types;
+            unsigned char* arg_is_callback;
             ffi_type* ret_type;
+            int ret_is_string;
             int arg_count;
             char* name;
+            struct Environment* module_context;
         } cfunc_val;
         struct {
             char* struct_name;
@@ -61,6 +65,7 @@ struct {
 } Value;
 typedef struct Environment {
     struct Environment* parent;
+    struct GsCallbackHandle* native_callbacks;
     struct {
         char* name;
         Value value;
@@ -68,13 +73,24 @@ typedef struct Environment {
     int var_count;
     int var_capacity;
 } Environment;
+
+typedef struct GsCallbackHandle {
+    Value callback;
+    Environment* owner;
+    struct GsCallbackHandle* next;
+} GsCallbackHandle;
+
+typedef struct InterpreterSession InterpreterSession;
+
 // Structure pour un module chargé
 #define VALUE_TYPE_DICT 10
+#define VALUE_TYPE_POINTER 13
 
 // Type de module
 typedef enum {
     MODULE_TYPE_FILE,
-    MODULE_TYPE_PACKAGE
+    MODULE_TYPE_PACKAGE,
+    MODULE_TYPE_NATIVE
 } ModuleType;
 
 // Structure pour un module chargé
@@ -86,6 +102,8 @@ typedef struct LoadedModule {
     
     ModuleType type;        // FILE ou PACKAGE
     struct LoadedModule* parent; // Package parent (si sous-module)
+    ASTNode* ast;           // AST retained by the module registry
+    void* native_handle;    // Handle de la bibliothèque d'extension C
     
     struct {
         struct LoadedModule** list;
@@ -126,6 +144,10 @@ typedef struct Promise {
     char* command;       // Commande shell exécutée
     int pid;             // PID du processus
     int pipe_fd;         // Pipe pour lire la sortie
+    ASTNode* function_node;
+    Environment* closure;
+    Value* args;
+    int arg_count;
 } Promise;
 
 // Structure pour le contexte d'exécution async
@@ -179,6 +201,7 @@ LoadedModule* find_module(ModuleRegistry* reg, char* path);
 void free_module_registry(ModuleRegistry* reg);
 // Fonctions d'environnement
 Environment* create_env(Environment* parent);
+void free_env(Environment* env);
 void env_set(Environment* env, char* name, Value value);
 Value* env_get(Environment* env, char* name);
 
@@ -186,8 +209,14 @@ Value* env_get(Environment* env, char* name);
 // Fonctions FFI
 ffi_type* get_ffi_type(char* type_name);
 void register_c_function(Environment* env, char* name, void* func_ptr, char* ret_type, int arg_count, ...);
+int register_c_function_signature(Environment* env, const char* name, void* func_ptr,
+                                  const char* ret_type, int arg_count,
+                                  const char* const* arg_types);
 void* load_c_library(char* path);
 void call_c_function(Value* cfunc, Value* args, int arg_count, Value* result);
+Value call_c_function_ffi(Value* cfunc, Value* args, int arg_count);
+void* retain_goscript_callback(Environment* env, Value callback);
+int invoke_goscript_callback(void* module_context, void* callback);
 
 // Fonctions réseau + DB natives (interpreter_net.c)
 void register_net_functions(Environment* env);
@@ -200,5 +229,10 @@ void print_value(Value val, int newline);
 void init_interpreter(void); 
 int evaluate_statement(ASTNode* node, Environment* env, char* current_file);
 void interpret_program(ASTNode* program);
+InterpreterSession* interpreter_session_create(void);
+int interpreter_session_execute(InterpreterSession* session, ASTNode* program, char* current_file);
+int interpreter_session_reset(InterpreterSession* session);
+void interpreter_session_destroy(InterpreterSession* session);
+void free_impl_table(void);
 
 #endif

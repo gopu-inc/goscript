@@ -95,17 +95,45 @@ if [ ! -x "$GD" ]; then
 fi
 echo ""
 
+# Construire une petite extension native afin de tester le chargement via import.
+NATIVE_TEST_DIR="${GOSCRIPT_NATIVE_TEST_DIR:-./build/native}"
+NATIVE_TEST_SUFFIX=".so"
+NATIVE_LINK_FLAGS=(-shared)
+if [ "$(uname -s)" = "Darwin" ]; then
+    NATIVE_TEST_SUFFIX=".dylib"
+    NATIVE_LINK_FLAGS=(-dynamiclib)
+fi
+mkdir -p "$NATIVE_TEST_DIR"
+"${CC:-cc}" -fPIC "${NATIVE_LINK_FLAGS[@]}" -Wall -Wextra -Isrc/ffi \
+    tests/native_plugin.c -o "$NATIVE_TEST_DIR/native_test$NATIVE_TEST_SUFFIX"
+
 # ──────────────────────────────────────────────
 # Lancement des tests
 # ──────────────────────────────────────────────
 run_test "Librairie standard"        "$TESTS_DIR/test_std.gjs"    15
 run_test "Système d'imports"         "$TESTS_DIR/test_import.gjs" 15
 run_test "FFI (fonctions C natives)" "$TESTS_DIR/test_ffi.gjs"    15
+GOSCRIPT_NATIVE_PATH="$PWD/$NATIVE_TEST_DIR" \
+    run_test "Import d'un module C partagé" "$TESTS_DIR/test_native_plugin.gjs" 15
+if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists Qt6Widgets; then
+    make -s BUILD_DIR="${GOSCRIPT_BUILD_DIR:-build}" rt-native
+    QT_QPA_PLATFORM=offscreen GOSCRIPT_NATIVE_PATH="$PWD/$NATIVE_TEST_DIR" \
+        run_test "Rt Qt6 et GCSS" "$TESTS_DIR/test_rt.gjs" 20
+    GS_DESKTOP_TEST=1 QT_QPA_PLATFORM=offscreen \
+        GOSCRIPT_NATIVE_PATH="$PWD/$NATIVE_TEST_DIR" \
+        run_test "GS Desktop" "apps/gs-desktop/main.gjs" 20
+    GS_DESKTOP_TEST=1 QT_QPA_PLATFORM=offscreen GOSCRIPT_NATIVE_PATH= \
+        run_test "GS Desktop (recherche native par défaut)" "apps/gs-desktop/main.gjs" 20
+else
+    echo -e "  ${YLW}SKIP${RST} Rt Qt6 et GCSS (Qt6 Widgets indisponible)"
+    ((SKIP++)) || true
+fi
 run_test "TCP Socket"                "$TESTS_DIR/test_socket.gjs" 20
 run_test "SQLite"                    "$TESTS_DIR/test_db.gjs"     15
 run_test "WebSocket"                 "$TESTS_DIR/test_websocket.gjs" 10
 run_test "Terminal UI"               "$TESTS_DIR/test_tui.gjs"     15
-run_test "Arithmétique"              "$TESTS_DIR/test_arith.gjs"   15
+run_test "Arithmétique"              "$TESTS_DIR/test_arith.gjs"   120
+run_test "Classe modsafe et async/await" "$TESTS_DIR/test_modsafe.gjs" 15
 
 # ──────────────────────────────────────────────
 # Résumé

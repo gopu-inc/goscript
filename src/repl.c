@@ -1,271 +1,237 @@
+#include <readline/history.h>
+#include <readline/readline.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
-#include <readline/readline.h>
-#include <readline/history.h>
-#include "ast.h"
+
+#include "interpreter.h"
+#include "lexer/token_cache.h"
 
 extern ASTNode* program_root;
 extern FILE* yyin;
 extern int yyparse(void);
-extern void interpret_program(ASTNode* program);
-extern void free_ast(ASTNode* node);
 
-// Couleurs ANSI
-#define RESET   "\033[0m"
-#define RED     "\033[31m"
-#define GREEN   "\033[32m"
-#define YELLOW  "\033[33m"
-#define BLUE    "\033[34m"
-#define MAGENTA "\033[35m"
-#define CYAN    "\033[36m"
-#define BOLD    "\033[1m"
+#define GREEN "\033[32m"
+#define CYAN "\033[36m"
+#define RESET "\033[0m"
+#define BOLD "\033[1m"
 
-// Mots-clés
-const char* keywords[] = {
-    "fn", "lt", "cn", "ret", "if", "else", "for", "while", 
-    "loop", "break", "import", "true", "false", "nil", "print", "println", NULL
-};
-
-char* get_prompt() {
-    static char prompt[50];
-    snprintf(prompt, sizeof(prompt), "%s>>>%s ", GREEN, RESET);
-    return prompt;
+static int append_text(char** buffer, size_t* length, const char* text, size_t text_length) {
+    if (text_length > (size_t)-1 - *length - 1) return 0;
+    char* resized = realloc(*buffer, *length + text_length + 1);
+    if (!resized) return 0;
+    memcpy(resized + *length, text, text_length);
+    *length += text_length;
+    resized[*length] = '\0';
+    *buffer = resized;
+    return 1;
 }
 
-char* colorize(const char* line) {
-    static char buffer[8192];
-    buffer[0] = '\0';
-    char word[256];
-    int i = 0, j;
-    int in_string = 0;
-    
-    while (line[i] != '\0') {
-        // Gestion des chaînes
-        if (line[i] == '"' && !in_string) {
-            in_string = 1;
-            strcat(buffer, GREEN);
-            strcat(buffer, "\"");
-            i++;
-            while (line[i] != '"' && line[i] != '\0') {
-                char c[2] = {line[i], '\0'};
-                strcat(buffer, c);
-                i++;
-            }
-            if (line[i] == '"') {
-                strcat(buffer, "\"");
-                i++;
-            }
-            strcat(buffer, RESET);
-            in_string = 0;
+static int has_open_delimiter(const char* source) {
+    char* delimiters = NULL;
+    size_t depth = 0;
+    size_t capacity = 0;
+    int in_comment = 0;
+    char quote = '\0';
+    int escaped = 0;
+
+    for (size_t i = 0; source[i]; i++) {
+        char c = source[i];
+        if (c == '\n') {
+            in_comment = 0;
+            quote = '\0';
+            escaped = 0;
             continue;
         }
-        
-        // Commentaires
-        if (line[i] == '/' && line[i+1] == '/') {
-            strcat(buffer, CYAN);
-            while (line[i] != '\0') {
-                char c[2] = {line[i], '\0'};
-                strcat(buffer, c);
-                i++;
-            }
-            strcat(buffer, RESET);
-            break;
+        if (in_comment) continue;
+
+        if (quote) {
+            if (escaped) escaped = 0;
+            else if (c == '\\') escaped = 1;
+            else if (c == quote) quote = '\0';
+            continue;
         }
-        
-        // Mots
-        if ((line[i] >= 'a' && line[i] <= 'z') || 
-            (line[i] >= 'A' && line[i] <= 'Z') || 
-            line[i] == '_') {
-            j = 0;
-            while ((line[i] >= 'a' && line[i] <= 'z') ||
-                   (line[i] >= 'A' && line[i] <= 'Z') ||
-                   (line[i] >= '0' && line[i] <= '9') ||
-                   line[i] == '_') {
-                word[j++] = line[i++];
-            }
-            word[j] = '\0';
-            
-            int is_keyword = 0;
-            for (int k = 0; keywords[k] != NULL; k++) {
-                if (strcmp(word, keywords[k]) == 0) {
-                    strcat(buffer, BOLD MAGENTA);
-                    strcat(buffer, word);
-                    strcat(buffer, RESET);
-                    is_keyword = 1;
-                    break;
+
+        if (c == '/' && source[i + 1] == '/') {
+            in_comment = 1;
+            i++;
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+        } else if (c == '{' || c == '(' || c == '[') {
+            if (depth == capacity) {
+                size_t new_capacity = capacity ? capacity * 2 : 16;
+                char* resized = realloc(delimiters, new_capacity);
+                if (!resized) {
+                    free(delimiters);
+                    return 0;
                 }
+                delimiters = resized;
+                capacity = new_capacity;
             }
-            
-            if (!is_keyword) {
-                strcat(buffer, word);
+            delimiters[depth++] = c;
+        } else if (c == '}' || c == ')' || c == ']') {
+            char expected = c == '}' ? '{' : c == ')' ? '(' : '[';
+            if (!depth || delimiters[depth - 1] != expected) {
+                free(delimiters);
+                return 0;
             }
-            continue;
+            depth--;
         }
-        
-        // Nombres
-        if (line[i] >= '0' && line[i] <= '9') {
-            strcat(buffer, YELLOW);
-            while ((line[i] >= '0' && line[i] <= '9') || line[i] == '.') {
-                char c[2] = {line[i], '\0'};
-                strcat(buffer, c);
-                i++;
-            }
-            strcat(buffer, RESET);
-            continue;
-        }
-        
-        // Opérateurs
-        if (strchr("+-*/=<>!&|%", line[i])) {
-            strcat(buffer, BLUE);
-            char c[2] = {line[i], '\0'};
-            strcat(buffer, c);
-            strcat(buffer, RESET);
-            i++;
-            continue;
-        }
-        
-        // Parenthèses
-        if (strchr("(){}[];,", line[i])) {
-            strcat(buffer, RED);
-            char c[2] = {line[i], '\0'};
-            strcat(buffer, c);
-            strcat(buffer, RESET);
-            i++;
-            continue;
-        }
-        
-        char c[2] = {line[i], '\0'};
-        strcat(buffer, c);
-        i++;
     }
-    
-    return buffer;
+
+    free(delimiters);
+    return depth > 0;
 }
 
-int evaluate_line(const char* line) {
-    if (strlen(line) == 0) return 0;
-    
-    // Créer fichier temporaire
-    char temp_file[] = "/tmp/goscript_XXXXXX";
-    int fd = mkstemp(temp_file);
-    if (fd == -1) {
-        printf("%sError: Cannot create temp file%s\n", RED, RESET);
+static int ends_with_continuation(const char* input, size_t length) {
+    size_t slash_count = 0;
+    while (length > slash_count && input[length - slash_count - 1] == '\\') slash_count++;
+    return slash_count % 2 != 0;
+}
+
+static int evaluate_input(InterpreterSession* session, const char* source) {
+    FILE* input = tmpfile();
+    if (!input) {
+        perror("REPL: cannot create temporary source");
         return 1;
     }
-    
-    write(fd, line, strlen(line));
-    write(fd, "\n", 1);
-    close(fd);
-    
-    yyin = fopen(temp_file, "r");
-    if (!yyin) {
-        unlink(temp_file);
+
+    size_t source_length = strlen(source);
+    if (fwrite(source, 1, source_length, input) != source_length ||
+        fputc('\n', input) == EOF || fflush(input) != 0) {
+        perror("REPL: cannot write temporary source");
+        fclose(input);
         return 1;
     }
-    
-    int parse_result = yyparse();
-    fclose(yyin);
-    
+    rewind(input);
+
+    program_root = NULL;
+    yyin = input;
+    int parse_result;
+    if (!gs_token_cache_prepare("REPL", source, source_length)) {
+        fprintf(stderr, "REPL: cannot tokenize input\n");
+        gs_token_cache_finish();
+        fclose(input);
+        yyin = NULL;
+        return 1;
+    }
+    parse_result = yyparse();
+    gs_token_cache_finish();
+    fclose(input);
+    yyin = NULL;
+
     if (parse_result == 0 && program_root) {
-        interpret_program(program_root);
+        if (interpreter_session_execute(session, program_root, "REPL") == 0) {
+            program_root = NULL;
+        } else {
+            fprintf(stderr, "REPL: could not retain parsed program\n");
+            parse_result = 1;
+        }
+    } else if (parse_result == 0) {
+        fprintf(stderr, "REPL: parsing produced no program\n");
+        parse_result = 1;
+    }
+
+    if (program_root) {
         free_ast(program_root);
         program_root = NULL;
     }
-    
-    unlink(temp_file);
-    return 0;
+    return parse_result != 0;
 }
 
-void show_help() {
+static void show_help(void) {
+    printf("\n%s=== Goscript REPL Help ===%s\n", BOLD CYAN, RESET);
+    printf("  .exit   Exit the REPL\n");
+    printf("  .help   Show this help\n");
+    printf("  .clear  Clear the screen\n");
+    printf("  .reset  Reset Goscript state and keep command history\n");
     printf("\n");
-    printf("%s=== Goscript REPL Help ===%s\n", BOLD CYAN, RESET);
-    printf("\n");
-    printf("  %sCommands:%s\n", YELLOW, RESET);
-    printf("    .exit      - Exit REPL\n");
-    printf("    .help      - Show this help\n");
-    printf("    .clear     - Clear screen\n");
-    printf("\n");
-    printf("  %sExamples:%s\n", YELLOW, RESET);
-    printf("    >>> lt a = 10\n");
-    printf("    >>> lt b = 20\n");
-    printf("    >>> println(a + b)\n");
-    printf("    30\n");
-    printf("\n");
-    printf("  %sMulti-line:%s\n", YELLOW, RESET);
-    printf("    Use \\ at end of line for multi-line input\n");
-    printf("\n");
+    printf("Open braces, parentheses, and brackets continue on the next line.\n");
+    printf("A trailing backslash also continues input explicitly.\n\n");
 }
 
-int repl_main() {
-    printf("\n");
-    printf("%s╔════════════════════════════════════════╗%s\n", BOLD CYAN, RESET);
-    printf("%s║      Goscript REPL v1.0               ║%s\n", BOLD CYAN, RESET);
-    printf("%s║      Type .help for help              ║%s\n", BOLD CYAN, RESET);
-    printf("%s╚════════════════════════════════════════╝%s\n", BOLD CYAN, RESET);
-    printf("\n");
-    
-    char* input;
-    char* multiline_buffer = NULL;
-    
-    while (1) {
-        char* prompt = get_prompt();
-        input = readline(prompt);
-        
-        if (!input) {
-            printf("\n");
-            break;
-        }
-        
-        if (strlen(input) > 0) {
-            add_history(input);
-        }
-        
-        // Commandes spéciales
-        if (strcmp(input, ".exit") == 0) {
-            free(input);
-            break;
-        } else if (strcmp(input, ".help") == 0) {
-            show_help();
-            free(input);
-            continue;
-        } else if (strcmp(input, ".clear") == 0) {
-            printf("\033[2J\033[H");
-            free(input);
-            continue;
-        }
-        
-        // Multi-line
-        int len = strlen(input);
-        if (len > 0 && input[len-1] == '\\') {
-            if (multiline_buffer == NULL) {
-                multiline_buffer = malloc(1);
-                multiline_buffer[0] = '\0';
-            }
-            input[len-1] = '\0';
-            size_t new_len = strlen(multiline_buffer) + strlen(input) + 2;
-            multiline_buffer = realloc(multiline_buffer, new_len);
-            strcat(multiline_buffer, input);
-            strcat(multiline_buffer, " ");
-            free(input);
-            continue;
-        }
-        
-        if (multiline_buffer) {
-            size_t new_len = strlen(multiline_buffer) + strlen(input) + 1;
-            multiline_buffer = realloc(multiline_buffer, new_len);
-            strcat(multiline_buffer, input);
-            free(input);
-            evaluate_line(multiline_buffer);
-            free(multiline_buffer);
-            multiline_buffer = NULL;
-        } else {
-            evaluate_line(input);
-            free(input);
-        }
+int repl_main(void) {
+    printf("\n%s╔════════════════════════════════════════╗%s\n", BOLD CYAN, RESET);
+    printf("%s║             Goscript REPL              ║%s\n", BOLD CYAN, RESET);
+    printf("%s║          Type .help for help           ║%s\n", BOLD CYAN, RESET);
+    printf("%s╚════════════════════════════════════════╝%s\n\n", BOLD CYAN, RESET);
+
+    InterpreterSession* session = interpreter_session_create();
+    if (!session) {
+        fprintf(stderr, "REPL: could not initialize interpreter session\n");
+        return 1;
     }
-    
+
+    char* source = NULL;
+    size_t source_length = 0;
+    int continuing = 0;
+
+    for (;;) {
+        char* input = readline(continuing ? "... " : GREEN ">>> " RESET);
+        if (!input) {
+            if (continuing) fprintf(stderr, "\nREPL: incomplete input discarded at end of input\n");
+            free(source);
+            break;
+        }
+
+        if (*input) add_history(input);
+        if (!continuing) {
+            if (strcmp(input, ".exit") == 0) {
+                free(input);
+                break;
+            }
+            if (strcmp(input, ".help") == 0) {
+                show_help();
+                free(input);
+                continue;
+            }
+            if (strcmp(input, ".clear") == 0) {
+                printf("\033[2J\033[H");
+                free(input);
+                continue;
+            }
+            if (strcmp(input, ".reset") == 0) {
+                if (interpreter_session_reset(session) != 0) {
+                    fprintf(stderr, "REPL: could not reset interpreter session\n");
+                    free(input);
+                    free(source);
+                    interpreter_session_destroy(session);
+                    return 1;
+                }
+                free(input);
+                continue;
+            }
+        }
+
+        size_t input_length = strlen(input);
+        int explicit_continuation = ends_with_continuation(input, input_length);
+        if (explicit_continuation) input_length--;
+        if (!source_length && input_length == 0 && !explicit_continuation) {
+            free(input);
+            continue;
+        }
+
+        char separator = explicit_continuation ? ' ' : '\n';
+        if (!append_text(&source, &source_length, input, input_length) ||
+            !append_text(&source, &source_length, &separator, 1)) {
+            fprintf(stderr, "REPL: out of memory while buffering input\n");
+            free(input);
+            free(source);
+            interpreter_session_destroy(session);
+            return 1;
+        }
+        free(input);
+
+        continuing = explicit_continuation || has_open_delimiter(source);
+        if (continuing) continue;
+
+        evaluate_input(session, source);
+        free(source);
+        source = NULL;
+        source_length = 0;
+    }
+
+    interpreter_session_destroy(session);
     printf("%sGoodbye!%s\n", GREEN, RESET);
     return 0;
 }

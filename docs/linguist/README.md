@@ -6,33 +6,43 @@ du dépôt ne peut pas en créer un nouveau. `linguist-language=Goscript` est
 donc ignoré tant que Goscript n'est pas dans Linguist.
 
 ## Ce qui est déjà fait dans ce dépôt
-- `.gitattributes` : `*.gjs`/`*.gos` déclarés `linguist-language=Goscript`
-  et `linguist-detectable` (actifs dès l'acceptation upstream) ; code généré
-  et scripts d'outillage exclus des statistiques.
+- `.gitattributes` : `*.gjs`, `*.gos` et `*.gscript` sont déclarés
+  `linguist-language=Goscript` et `linguist-detectable`. Ces règles ne peuvent
+  pas créer le langage dans GitHub Linguist; elles seront prises en compte
+  lorsque Linguist connaîtra Goscript.
 - Grammaire TextMate : `syntaxes/goscript.tmLanguage.json`
   (`scopeName: source.goscript`).
+- Licence Apache-2.0 à la racine du dépôt.
 - Parseurs Bison générés en Java et en C++ supprimés : c'étaient eux qui
   faisaient apparaître « Java » et « C++ » dans la barre.
 
 ## Ce qu'il reste à faire pour l'ajout upstream
-1. **Licence** : ajouter un fichier `LICENSE` (Linguist exige une licence
-   libre pour la grammaire).
-2. **Usage** : Linguist demande qu'une extension soit utilisée dans un
-   nombre important de dépôts GitHub publics (de l'ordre de 200) avant
-   d'accepter un nouveau langage. Vérifier le critère à jour dans
-   `CONTRIBUTING.md` de Linguist.
-3. **Conflit `.gjs`** : Linguist attribue déjà `.gjs` à *Glimmer JS*. Il
-   faut soit mettre `.gos` comme extension principale, soit proposer une
-   règle dans `lib/linguist/heuristics.yml` (par ex. présence de `fn main()`,
-   `lt ` ou `muts ` pour Goscript, de `<template>` pour Glimmer).
-4. **Exemples** : ajouter quelques vrais programmes dans
-   `samples/Goscript/` de Linguist (sources du dépôt `exemples/`).
-5. **Grammaire** : référencer ce dépôt dans `vendor/README.md` et lancer
+1. **Usage** : Linguist ajoute les langages/extensions lorsqu'il existe
+   suffisamment d'usage public sur GitHub. Vérifier les critères à jour dans
+   [CONTRIBUTING.md](https://github.com/github-linguist/linguist/blob/main/CONTRIBUTING.md)
+   et fournir une recherche GitHub démontrant cet usage.
+2. **Conflit `.gjs`** : vérifier son attribution actuelle dans
+   `languages.yml`; si elle est déjà associée à un autre langage, proposer
+   `.gos` comme extension principale et une heuristique de désambiguïsation.
+3. **Exemples** : ajouter de vrais programmes sous `samples/Goscript/` dans
+   Linguist.
+4. **Grammaire** : référencer ce dépôt dans `vendor/README.md` et lancer
    `script/add-grammar https://github.com/gopu-inc/goscript`.
-6. Ajouter l'entrée de `languages-entry.yml` à `languages.yml`, puis ouvrir la PR.
+5. Ajouter l'entrée de [languages-entry.yml](./languages-entry.yml) dans
+   `languages.yml`, générer l'identifiant avec `script/update-ids`, puis
+   ouvrir une pull request selon le modèle Linguist.
 
 ## En attendant
-Les fichiers `.gjs` ne sont pas comptés dans la barre (c'est voulu : les
-étiqueter « Glimmer JS » serait faux). Pour afficher un langage existant à
-la place, remplacer `Goscript` par son nom dans `.gitattributes`
-(à éviter : c'est trompeur pour les visiteurs).
+Pour d'autres dépôts, les utilisateurs peuvent ajouter ces lignes à leur
+`.gitattributes` :
+
+```gitattributes
+*.gos linguist-language=Goscript linguist-detectable
+*.gjs linguist-language=Goscript linguist-detectable
+*.gscript linguist-language=Goscript linguist-detectable
+```
+
+Elles ne prendront effet qu'après l'ajout de Goscript à Linguist. La coloration
+syntaxique de GitHub nécessite aussi que sa grammaire TextMate soit acceptée
+dans Linguist; une grammaire présente uniquement dans ce dépôt ne configure pas
+les autres dépôts GitHub.

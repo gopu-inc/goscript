@@ -16,14 +16,18 @@ Prérequis Linux (Debian/Ubuntu):
 
 ```sh
 sudo apt-get update
-sudo apt-get install -y build-essential flex bison libffi-dev zlib1g-dev make
+sudo apt-get install -y build-essential flex bison libffi-dev zlib1g-dev make qt6-base-dev
 ```
 
 Sur macOS, installez Xcode Command Line Tools et Homebrew, puis:
 
 ```sh
-brew install flex bison libffi make
+brew install flex bison libffi make qt
 ```
+
+Qt6 Widgets est requis pour construire le backend graphique Rt ; `make install`
+le construit et l'installe également. Pour compiler uniquement `gd`, Qt6 n'est
+pas nécessaire.
 
 Clonez le dépôt officiel, compilez `gd`, puis installez aussi le lanceur Golem
 et ses fichiers Goscript:
@@ -115,15 +119,16 @@ sources ne dépend pas de l'existence d'une release.
 
 ## Installation locale d’un exécutable
 
-Pour installer le paquet du répertoire courant, ses dépendances et une
-commande exécutable à partir du manifeste :
+Pour installer le projet courant (ou un autre dossier local), ses dépendances
+et sa commande à partir du manifeste :
 
 ```sh
-sudo golem install --local .
+sudo golem install --local /chemin/vers/mon-projet
+golem remove --local mon-paquet
 ```
 
-Dans `[metadata]`, `entry` choisit le fichier Goscript lancé par `gd -c`, et
-`command` nomme le script créé dans `/usr/local/bin` :
+Dans `[metadata]`, `entry` (ou `entrypoint`/`main`) choisit le fichier
+Goscript lancé, et `command` nomme le script créé dans `/usr/local/bin` :
 
 ```toml
 [metadata]
@@ -134,9 +139,12 @@ command = "curse"
 
 Golem installe le paquet et les dépendances résolues dans
 `/usr/local/share/goscript`, puis crée `/usr/local/bin/curse`. Le lanceur
-exécute `gd -c curse` et transmet les arguments au programme. Pour une
-installation sans privilèges, définir `GOSCRIPT_MODULE_DIR` et
-`GOSCRIPT_BIN_DIR` vers des dossiers accessibles en écriture et ajouter le
+exécute le point d’entrée déclaré par le manifeste et transmet les arguments
+au programme. Les fichiers sont préparés avant remplacement; si la mise à
+jour du paquet ou de son lanceur échoue, l’installation précédente est
+restaurée. La commande refuse d’écraser une commande système non gérée par
+Golem. Pour une installation sans privilèges, définir `GOSCRIPT_MODULE_DIR`
+et `GOSCRIPT_BIN_DIR` vers des dossiers accessibles en écriture et ajouter le
 second au `PATH`.
 
 Les commandes `golem install <nom>` et `golem install` gardent leur rôle de
@@ -179,6 +187,18 @@ par GitHub Raw. Les routes historiques du registre redirigent également vers
 les scripts du dépôt officiel.
 
 ## Commandes
+
+Pour construire un paquet Debian autonome depuis un projet GoScript contenant
+`main.gjs`, puis l’installer avec le gestionnaire Debian :
+
+```sh
+golem build-app mon-app main.gjs 1.0.0 dist/mon-app.deb
+sudo apt install ./dist/mon-app.deb
+```
+
+Le paquet `.deb` et `golem install --local` sont deux modes distincts :
+`apt install` installe le paquet Debian dans le système, tandis que Golem
+installe un projet GoScript dans le préfixe de modules et crée sa commande.
 
 ```sh
 ./golem help

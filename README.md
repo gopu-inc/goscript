@@ -15,8 +15,9 @@ Binaire principal compilé: `gd` (généré par `make`).
 
 Principales caractéristiques
 - Typage dynamique au runtime
-- Syntaxe familière (fonctions `fn`, `struct`, `impl`, `match`, `async/await`)
+- Syntaxe familière (fonctions `fn`, `class`, `struct`, `impl`, `match`, `async/await`)
 - Intégration système native (`sysf`, `sh`, FFI, `unsafe`)
+- Chargement d'extensions C partagées via `import` (ABI `cgoscript`, voir [docs/native-extensions.md](docs/native-extensions.md))
 - Gestion d'environnement (`genv`) et gestionnaire de paquets Goscript (`golem`)
 - Support pour éditeurs (grammars, snippets, VSCode extension via `package.json`)
 
@@ -51,11 +52,13 @@ complètes sont dans [`docs/golem.md`](docs/golem.md).
 Prérequis (exemples pour Debian/Ubuntu) :
 ```bash
 sudo apt-get update
-sudo apt-get install -y build-essential flex bison libffi-dev zlib1g-dev libreadline-dev make gcc
+sudo apt-get install -y build-essential flex bison libffi-dev zlib1g-dev libreadline-dev make gcc qt6-base-dev
 ```
 macOS (Homebrew) :
 ```bash
 brew install flex bison libffi make
+brew install readline
+brew install qt
 ```
 
 Construire depuis la source :
@@ -72,6 +75,8 @@ Pour éviter `sudo`, utilisez `make install PREFIX="$HOME/.local"` puis ajoutez
 une release GitHub avec vérification SHA-256; si aucune archive n'est publiée
 pour la plateforme, il clone ce même dépôt et compile depuis les sources.
 Voir `docs/golem.md` pour les prérequis, les commandes de release et Golem.
+Qt6 Widgets est nécessaire pour construire et installer le backend graphique Rt
+(`make rt` ou `make install`), mais pas pour compiler uniquement `gd` avec `make`.
 
 ---
 
@@ -82,12 +87,29 @@ Exécuter un script :
 ./build/bin/gd exemples/hello.gjs
 ```
 
+Lancer le REPL interactif :
+```bash
+./build/bin/gd
+# ou explicitement :
+./build/bin/gd --interactive
+```
+Les blocs commencés par `{`, `(` ou `[` continuent automatiquement sur les
+lignes suivantes jusqu'à fermeture. Le caractère `\` en fin de ligne force
+aussi la continuation. Les variables et fonctions restent disponibles entre
+les entrées; `.reset` réinitialise l'état Goscript sans effacer l'historique
+readline.
+
 Options courantes (extrait du binaire):
 ```text
 ./build/bin/gd --version
 ./build/bin/gd <script.gjs> [args...]
 ./build/bin/gd --vm <script.gjs>
 ```
+
+L’extension VS Code détecte les fichiers `.gjs` comme Goscript et fournit la
+coloration syntaxique, les suggestions, les snippets, la navigation locale,
+les symboles, les infobulles et la vérification syntaxique avec `gd --check`.
+Pour la configurer ou la tester, voir [vscode/README.md](vscode/README.md).
 
 Au lancement, `gd` génère automatiquement le cache lexical
 `__gocache__/<nom>.goscript.gbc` près du script et des modules importés. Ce
@@ -113,6 +135,25 @@ async fn fetch() {
 fn main() {
   lt data = await fetch()
   println(data)
+}
+```
+
+`class` déclare un type Goscript, et ses méthodes se définissent dans un bloc
+`impl`. Les méthodes publiques et `async` sont disponibles après import du
+module. Appeler une fonction `async fn` crée une tâche différée; `await` exécute
+et récupère son résultat.
+
+```gjs
+import nn
+
+class Model {
+  model: int
+}
+
+impl Model {
+  pub async fn forward(self, inputs: int): int {
+    ret nn::forward(self.model, inputs)
+  }
 }
 ```
 
@@ -206,6 +247,7 @@ Build and install from the official repository (Linux/macOS):
 git clone https://github.com/gopu-inc/goscript.git
 cd goscript
 # prerequisites: gcc, make, flex, bison, libffi and zlib development files
+# Qt 6 Widgets development files are also required by `make install` (Rt backend)
 make
 ./build/bin/gd --version
 sudo make install PREFIX=/usr/local
@@ -217,8 +259,10 @@ repository, or builds from a temporary clone of this repository when a
 prebuilt release is unavailable. See [`docs/golem.md`](docs/golem.md).
 
 Features summary:
-- Dynamic typing, familiar syntax (`fn`, `struct`, `impl`, `match`, `async/await`)
+- Dynamic typing, familiar syntax (`fn`, `class`, `struct`, `impl`, `match`, `async/await`)
 - Native shell integration: `sysf` (captured stdout), `sh` (exit code)
+- Shared C extensions can be imported with the `cgoscript` ABI (see [docs/native-extensions.md](docs/native-extensions.md))
+- GS Desktop, the initial Goscript IDE built with Rt/Qt6 (see [docs/gs-desktop.md](docs/gs-desktop.md))
 - Modules in `lib/`, examples in `exemples/`
 - Editor support (VSCode grammar in `grammars/`, package.json)
 

@@ -9,7 +9,7 @@ extern char* resolve_module_path(char* current_file, char* import_path);
 extern LoadedModule* load_module(ModuleRegistry* reg, Environment* parent_env,
                                  char* current_file, char* import_path,
                                  char* alias, ASTNode* constraints);
-extern void register_impl(char* struct_name, ASTNode* impl_node);
+extern void register_impl(char* struct_name, ASTNode* impl_node, Environment* closure);
 
 extern int goscript_argc;
 extern char** goscript_argv;
@@ -1106,7 +1106,7 @@ static void bc_setup_globals(Environment* global, ASTNode* program) {
         for (int i = 0; i < program->program.statements->count; i++) {
             ASTNode* stmt = program->program.statements->nodes[i];
             if (stmt->type == NODE_IMPL) {
-                register_impl(stmt->impl.name, stmt);
+                register_impl(stmt->impl.name, stmt, global);
             }
         }
 

@@ -1,9 +1,17 @@
 {
   "name": "goscript-language",
-  "version": "2.0.0",
+  "version": "2.0.3",
   "description": "Goscript language support for GitHub, VS Code, and other editors",
   "displayName": "Goscript",
-  "main": "grammars/goscript.json",
+  "icon": "./icons/goscript.png",
+  "publisher": "gopu-inc",
+  "main": "./extension.js",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "activationEvents": [
+    "onLanguage:goscript"
+  ],
   "repository": {
     "type": "git",
     "url": "https://github.com/gopu-inc/goscript"
@@ -25,10 +33,30 @@
   },
   "homepage": "https://github.com/gopu-inc/goscript#readme",
   "categories": [
-    "Programming Languages",
-    "Formatters"
+    "Programming Languages"
   ],
   "contributes": {
+    "commands": [
+      {
+        "command": "goscript.check",
+        "title": "GoScript: Check Syntax"
+      }
+    ],
+    "configuration": {
+      "title": "GoScript",
+      "properties": {
+        "goscript.compilerPath": {
+          "type": "string",
+          "default": "gd",
+          "description": "Path to the GoScript compiler executable, or its command name when it is on PATH."
+        },
+        "goscript.checkOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Run the GoScript syntax checker when a GoScript file is saved."
+        }
+      }
+    },
     "languages": [
       {
         "id": "goscript",
@@ -50,22 +78,27 @@
       {
         "language": "goscript",
         "scopeName": "source.goscript",
-        "path": "./grammars/goscript.json"
+        "path": "./syntaxes/goscript.tmLanguage.json"
       }
     ],
-    "themes": [
+    "snippets": [
       {
-        "label": "Goscript Dark",
-        "uiTheme": "vs-dark",
-        "path": "./themes/goscript-dark.json"
+        "language": "goscript",
+        "path": "./snippets/goscript.json"
+      }
+    ],
+    "iconThemes": [
+      {
+        "id": "goscript-file-icons",
+        "label": "Goscript File Icons",
+        "path": "./icons/goscript-icon-theme.json"
       }
     ]
   },
   "scripts": {
-    "build": "node -e \"JSON.parse(require('node:fs').readFileSync('grammars/goscript.json', 'utf8'))\"",
-    "test": "npm run build"
-  },
-  "dependencies": {
-    "pnpm": "^12.21.0"
+    "vscode:package": "vsce package --no-dependencies --readme-path vscode/README.md",
+    "build": "node --test extension-tests/*.test.js",
+    "test": "npm run build",
+    "coverage": "node --test --experimental-test-coverage extension-tests/*.test.js"
   }
 }

@@ -88,7 +88,7 @@ pub fn detect_type(value: string): string {
 // INSTANCE GLOBALE
 // ============================================
 
-pub lt types = Types{}
+pub lt types = new Types{}
 
 // ============================================
 // FONCTIONS UTILITAIRES

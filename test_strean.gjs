@@ -36,6 +36,7 @@ fn main() {
     strean::get("/hello/:name", greeting)
     strean::post("/echo", echo_form)
     strean::get("/template/:name", rendered_page)
-    with open("index.html") as page: strean::route("GET", "/page", page)
-    strean::run(19391)
+    with open("index.html") as page:
+        strean::route("GET", "/page", page)
+    strean::run(193910)
 }

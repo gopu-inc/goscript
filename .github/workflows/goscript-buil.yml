@@ -16,9 +16,18 @@ on:
       - 'goscript.toml'
       - 'Makefile'
       - '.gitignore'
+      - '.gitattributes'
+      - '.vscodeignore'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'extension.js'
+      - 'completion-data.js'
+      - 'extension-tests/**'
+      - 'language-configuration.json'
+      - 'syntaxes/**'
+      - 'snippets/**'
+      - 'icons/**'
       - 'golem'
-      - 'golem-launcher.sh'
-      - 'golem-cli.gjs'
       - 'install.sh'
       - 'install.ps1'
       - 'update.sh'
@@ -39,9 +48,18 @@ on:
       - 'gpm/**'
       - 'Makefile'
       - '.gitignore'
+      - '.gitattributes'
+      - '.vscodeignore'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'extension.js'
+      - 'completion-data.js'
+      - 'extension-tests/**'
+      - 'language-configuration.json'
+      - 'syntaxes/**'
+      - 'snippets/**'
+      - 'icons/**'
       - 'golem'
-      - 'golem-launcher.sh'
-      - 'golem-cli.gjs'
       - 'install.sh'
       - 'install.ps1'
       - 'update.sh'
@@ -181,7 +199,7 @@ jobs:
           make install PREFIX="$STAGE"
           test -x "$STAGE/bin/gd.exe"
           mv "$STAGE/bin/golem" "$STAGE/bin/golem.sh"
-          install -m 755 golem.cmd "$STAGE/bin/golem.cmd"
+          install -m 755 lib/golem/golem.cmd "$STAGE/bin/golem.cmd"
           for executable in "$STAGE/bin/gd.exe" /usr/bin/curl.exe /usr/bin/tar.exe /usr/bin/sha256sum.exe; do
             if [ -f "$executable" ]; then
               if [ "$executable" != "$STAGE/bin/gd.exe" ]; then
@@ -265,37 +283,38 @@ jobs:
           path: test-report.md
 
   # ============================================
-  # JOB 3: Analyse de code
+  # JOB 3: Coverage pour le runtime et l'extension
   # ============================================
-  analyze:
-    name: Code Analysis
+  coverage:
+    name: Coverage
     runs-on: ubuntu-latest
-    
+
     steps:
       - name: 📥 Checkout code
         uses: actions/checkout@v7
 
-      - name: 🔍 Lint Goscript files
-        run: |
-          echo "Linting .gjs files..."
-          find . -name "*.gjs" -type f | while read file; do
-            echo "Checking: $file"
-            # Basic syntax check
-            grep -n "fn " "$file" | head -5 || true
-          done
+      - name: 🟢 Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
 
-      - name: 📏 Count lines of code
+      - name: 🔧 Install coverage build dependencies
         run: |
-          echo "## Code Statistics" >> code-stats.md
-          echo "\`\`\`" >> code-stats.md
-          cloc . --exclude-dir=.git,node_modules --quiet || echo "cloc not installed"
-          echo "\`\`\`" >> code-stats.md
+          sudo apt-get update
+          sudo apt-get install -y build-essential flex bison libffi-dev libreadline-dev zlib1g-dev libsqlite3-dev
 
-      - name: 📤 Upload stats
+      - name: 📊 Run tests and generate coverage
+        run: |
+          make coverage
+          npm run coverage > build/coverage/node-coverage.txt
+
+      - name: 📤 Upload coverage reports
         uses: actions/upload-artifact@v7
         with:
-          name: code-stats
-          path: code-stats.md
+          name: goscript-coverage
+          path: |
+            build/coverage/report/
+            build/coverage/node-coverage.txt
 
   # ============================================
   # JOB 5: Release (seulement sur tag)

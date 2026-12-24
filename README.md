@@ -78,6 +78,36 @@ Voir `docs/golem.md` pour les prérequis, les commandes de release et Golem.
 Qt6 Widgets est nécessaire pour construire et installer le backend graphique Rt
 (`make rt` ou `make install`), mais pas pour compiler uniquement `gd` avec `make`.
 
+### Image conteneur
+
+Une image Docker officielle peut exécuter directement les scripts Goscript. La
+commande par défaut est `gd`, comme `python` dans les images Python officielles.
+
+Construire les tags `latest` et `2.0` depuis le dépôt :
+
+```bash
+docker build --build-arg GOSCRIPT_VERSION=2.0 \
+  -t goscript:2.0 -t goscript:latest .
+```
+
+Exécuter un script local :
+
+```bash
+docker run --rm -v "$PWD:/workspace" goscript:latest app.gjs
+```
+
+Utiliser GoScript comme image de base :
+
+```dockerfile
+FROM goscript:latest
+WORKDIR /app
+COPY . .
+CMD ["main.gjs"]
+```
+
+Les images versionnées doivent être publiées avec le même tag que la release,
+par exemple `goscript:2.0`. Le tag `latest` désigne la dernière release publiée.
+
 ---
 
 ## 2) 🇫🇷 Usage rapide

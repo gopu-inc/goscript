@@ -29,6 +29,9 @@ fn rendered_page(request: any): any {
 }
 
 fn main() {
+    lt PORT = 19391
+    println(f"server opening on port {PORT}")
+
     strean::config_set("APP_NAME", "Strean")
     strean::before_request(strean::logger)
     strean::enable_cors()
@@ -37,6 +40,7 @@ fn main() {
     strean::post("/echo", echo_form)
     strean::get("/template/:name", rendered_page)
     with open("index.html") as page:
-        strean::route("GET", "/page", page)
-    strean::run(193910)
+        strean::route_as("GET", "/page", page, "html")
+    strean::run(PORT)
+
 }

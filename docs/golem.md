@@ -209,12 +209,49 @@ installe un projet GoScript dans le préfixe de modules et crée sa commande.
 ./golem install
 ./golem build
 ./golem login mon-compte
+./golem oauth login
 ./golem publish
 ./golem logout
 ./golem list
 ./golem remove http
 ./golem update
 ./golem doctor
+```
+
+### Authentification CLI par jeton Bearer
+
+Le registre peut émettre un jeton personnel pour Golem. Il commence par
+`zhg_` et contient 256 bits aléatoires. Le registre ne conserve que son hash,
+et le jeton n'expire pas automatiquement. Il peut être révoqué côté registre.
+
+Pour connecter Golem avec un jeton existant :
+
+```sh
+golem oauth login
+```
+
+Golem demande le jeton sans l'afficher, vérifie `GET /v5.2/auth/me` avec
+`Authorization: Bearer <jeton>`, puis le sauvegarde avec des permissions
+réservées à l'utilisateur. Le jeton n'est jamais écrit dans la sortie du
+terminal. Les téléchargements et publications réutilisent ensuite exactement
+ce jeton.
+
+Le serveur fournit aussi un échange de credentials pour créer un jeton :
+
+```sh
+curl -X POST https://gsql-badge.onrender.com/v5.2/auth/token \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"mon-compte","password":"mot-de-passe"}'
+```
+
+La réponse contient le jeton une seule fois. Conservez-le dans un gestionnaire
+de secrets et ne le placez pas dans le code source.
+
+Pour révoquer le jeton courant :
+
+```sh
+curl -X POST https://gsql-badge.onrender.com/v5.2/auth/token/revoke \
+  -H "Authorization: Bearer $GOLEM_TOKEN"
 ```
 
 `./golem install` sans nom installe les dépendances du manifeste courant.

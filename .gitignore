@@ -68,3 +68,5 @@ src/parser/parser.java
 src/parser/parser.tab.*
 backup_lib.tar.gz
 model.gsm
+gcli
+gty
